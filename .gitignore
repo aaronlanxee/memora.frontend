@@ -1,0 +1,17 @@
+# AI model weights
+*.pt
+
+# Large MobileCLIP model files
+mobileclip_blt.ts
+mobileclip2_b.ts
+
+# Python environments
+venv/
+myenv/
+__pycache__/
+
+# Secrets
+.env
+
+# Python cache
+*.pyc

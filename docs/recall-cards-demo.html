@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recall Cards</title>
+<style>
+  :root {
+    --bg: #f4f1ec;
+    --card: #ffffff;
+    --card-back: #1d1d1f;
+    --text: #1d1d1f;
+    --text-mid: #5c5c63;
+    --accent: #3b6ef5;
+    --chip: #eef2ff;
+    --shadow: 0 10px 30px rgba(0,0,0,.12);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    min-height: 100vh;
+    overflow-x: hidden;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 24px 16px;
+  }
+  header { width: 100%; max-width: 380px; margin-bottom: 18px; }
+  header h1 { font-size: 20px; }
+  header p { font-size: 14px; color: var(--text-mid); margin-top: 4px; }
+
+  /* ---- the stack ---- */
+  .stack {
+    position: relative;
+    width: 100%;
+    max-width: 340px;
+    height: 560px;
+    margin-top: 12px;
+    touch-action: pan-y;
+  }
+  .card {
+    position: absolute;
+    inset: 0;
+    background: var(--card);
+    border-radius: 22px;
+    box-shadow: var(--shadow);
+    border: 3px solid var(--card-back);
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    transform-origin: 50% 100%;
+    transition: transform .35s cubic-bezier(.2,.8,.2,1), opacity .35s;
+    user-select: none;
+    overflow: hidden;
+  }
+  /* fanned cards behind, like a hand of playing cards */
+  .card[data-pos="1"] { transform: rotate(7deg)  translate(14px, 6px);  z-index: 2; }
+  .card[data-pos="2"] { transform: rotate(-7deg) translate(-14px, 8px); z-index: 1; }
+  .card[data-pos="0"] { z-index: 3; cursor: grab; }
+  .card[data-pos="hidden"] { opacity: 0; pointer-events: none; transform: scale(.9); }
+  .card[data-pos="1"] > *, .card[data-pos="2"] > * { visibility: hidden; }
+  .card[data-pos="1"], .card[data-pos="2"] { background: var(--card-back); }
+  .card.gone { transform: translate(-140%, -20px) rotate(-22deg) !important; opacity: 0; }
+  .card.dragging { transition: none; cursor: grabbing; }
+
+  .card .step { font-size: 12px; font-weight: 600; color: var(--text-mid); letter-spacing: .4px; text-transform: uppercase; }
+  .card img {
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    object-fit: cover;
+    border-radius: 14px;
+    background: #ddd;
+    pointer-events: none;
+  }
+  .card .time {
+    align-self: flex-start;
+    background: var(--chip);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+  }
+  .card .question { font-size: 20px; font-weight: 700; line-height: 1.3; }
+  .card .hint { font-size: 15px; color: var(--text-mid); line-height: 1.45; }
+  .card .spacer { flex: 1; }
+  .card .swipe-hint { font-size: 13px; color: var(--text-mid); text-align: center; }
+  .card .again {
+    border: 0; border-radius: 12px; padding: 12px;
+    background: var(--accent); color: #fff; font-size: 16px; font-weight: 600;
+  }
+
+  .controls { display: flex; gap: 10px; margin-top: 26px; width: 100%; max-width: 340px; }
+  .controls button {
+    flex: 1; border: 0; border-radius: 12px; padding: 12px;
+    font-size: 15px; font-weight: 600; cursor: pointer;
+    background: #e4e0d8; color: var(--text);
+  }
+  .controls button.primary { background: var(--accent); color: #fff; }
+  .controls button:disabled { opacity: .4; cursor: default; }
+  .dots { display: flex; gap: 6px; justify-content: center; margin-top: 30px; }
+  .dots span { width: 7px; height: 7px; border-radius: 50%; background: #cfc9bd; }
+  .dots span.on { background: var(--accent); }
+</style>
+</head>
+<body>
+  <header>
+    <h1 id="title">Let's remember together</h1>
+    <p id="intro"></p>
+  </header>
+
+  <div class="stack" id="stack"></div>
+  <div class="dots" id="dots"></div>
+  <div class="controls">
+    <button id="back">Back</button>
+    <button id="next" class="primary">Next</button>
+  </div>
+
+<script>
+/*
+ * Reference UI for the recall cards.
+ * Data shape = GET /api/recall_cards/?object_id=<id>
+ *           or the "cards" event of POST /api/user_prompt/
+ *           ("I still can't find it").
+ * Swipe left (or press Next) for the next card; swipe right goes back.
+ */
+
+// Sample data in the exact API format. The image is a placeholder.
+const PLACEHOLDER = "data:image/svg+xml;utf8," + encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">' +
+  '<rect width="400" height="300" fill="#c9cfd8"/>' +
+  '<rect x="150" y="120" width="110" height="70" fill="none" stroke="red" stroke-width="4"/>' +
+  '<text x="200" y="265" font-family="sans-serif" font-size="18" text-anchor="middle" fill="#444">Last-seen picture</text></svg>'
+);
+
+const SAMPLE = {
+  object: { id: 1, name: "wallet", color: "#e53935" },
+  image: null,          // base64 JPEG from the API
+  image_type: "image/jpeg",
+  seen_at_text: "December 02, 2026 at 03:42 PM",
+  intro: "Let's try to remember where your wallet is. Swipe left to go through the cards.",
+  cards: [
+    { kind: "companion", show_image: true,
+      question: "Your phone was also in this picture. Did you pick them up together?",
+      hint: "If you did, check where you left your phone." },
+    { kind: "context", show_image: true,
+      question: "Your wallet was last seen here at 3:42 PM on December 2. What were you doing then?",
+      hint: "Picture that moment: where you stood, what you were holding, who was with you." },
+    { kind: "after", show_image: false,
+      question: "What did you do right after that? Where did you go next?",
+      hint: "Go step by step. Small details often bring back the moment you put it down." },
+    { kind: "doorway", show_image: false,
+      question: "Did you walk into another room or go outside right after?",
+      hint: "Things are often set down when we pass through a doorway: the bathroom, the bedroom, the door, the car." },
+    { kind: "busy", show_image: false,
+      question: "Were you busy or interrupted? Were your hands full?",
+      hint: "When your mind is on something else, it's easy to put things down without noticing." },
+    { kind: "habit", show_image: false,
+      question: "Where do you usually keep your wallet?",
+      hint: "Check its usual spot, and the places near it, like pockets, bags and tables." },
+    { kind: "rest", show_image: false,
+      question: "Still not found? Take a short break.",
+      hint: "Memories often come back when you stop trying hard. Ask me again anytime." },
+  ],
+};
+
+const stackEl = document.getElementById("stack");
+const dotsEl = document.getElementById("dots");
+const backBtn = document.getElementById("back");
+const nextBtn = document.getElementById("next");
+
+let data, cardEls = [], index = 0;
+
+function render(d) {
+  data = d;
+  index = 0;
+  document.getElementById("intro").textContent = d.intro || "";
+  const imgSrc = d.image ? `data:${d.image_type};base64,${d.image}` : PLACEHOLDER;
+
+  stackEl.innerHTML = "";
+  dotsEl.innerHTML = "";
+  cardEls = d.cards.map((c, i) => {
+    const el = document.createElement("div");
+    el.className = "card";
+    const last = i === d.cards.length - 1;
+    el.innerHTML = `
+      <div class="step">Card ${i + 1} of ${d.cards.length}</div>
+      ${c.show_image ? `<img alt="Where your ${d.object.name} was last seen" src="${imgSrc}">` : ""}
+      ${c.show_image && d.seen_at_text ? `<div class="time">Last seen ${d.seen_at_text}</div>` : ""}
+      <div class="question"></div>
+      <div class="hint"></div>
+      <div class="spacer"></div>
+      ${last
+        ? `<button class="again">Start over</button>`
+        : `<div class="swipe-hint">Swipe left for the next card</div>`}
+    `;
+    el.querySelector(".question").textContent = c.question;
+    el.querySelector(".hint").textContent = c.hint;
+    if (last) el.querySelector(".again").onclick = () => go(-index);
+    stackEl.appendChild(el);
+    dotsEl.appendChild(document.createElement("span"));
+    attachSwipe(el);
+    return el;
+  });
+  layout();
+}
+
+function layout() {
+  cardEls.forEach((el, i) => {
+    el.classList.toggle("gone", i < index);
+    const pos = i - index;
+    el.dataset.pos = i < index ? "gone" : pos <= 2 ? String(pos) : "hidden";
+    el.style.transform = "";
+  });
+  [...dotsEl.children].forEach((d, i) => d.classList.toggle("on", i === index));
+  backBtn.disabled = index === 0;
+  nextBtn.disabled = index === cardEls.length - 1;
+}
+
+function go(step) {
+  index = Math.max(0, Math.min(cardEls.length - 1, index + step));
+  layout();
+}
+
+function attachSwipe(el) {
+  let startX = 0, dx = 0, active = false;
+
+  el.addEventListener("pointerdown", e => {
+    if (el.dataset.pos !== "0" || e.target.closest("button")) return;
+    active = true; startX = e.clientX; dx = 0;
+    el.setPointerCapture(e.pointerId);
+    el.classList.add("dragging");
+  });
+  el.addEventListener("pointermove", e => {
+    if (!active) return;
+    dx = e.clientX - startX;
+    el.style.transform = `translateX(${dx}px) rotate(${dx / 18}deg)`;
+  });
+  const end = () => {
+    if (!active) return;
+    active = false;
+    el.classList.remove("dragging");
+    if (dx < -80 && index < cardEls.length - 1) go(1);       // swipe left: next
+    else if (dx > 80 && index > 0) go(-1);                    // swipe right: back
+    else el.style.transform = "";
+  };
+  el.addEventListener("pointerup", end);
+  el.addEventListener("pointercancel", end);
+}
+
+backBtn.onclick = () => go(-1);
+nextBtn.onclick = () => go(1);
+document.addEventListener("keydown", e => {
+  if (e.key === "ArrowRight") go(1);
+  if (e.key === "ArrowLeft") go(-1);
+});
+
+render(SAMPLE);
+</script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+# ByteTrack settings for Memora.
+#
+# Same as Ultralytics' default bytetrack.yaml except track_buffer.
+# Memora runs YOLO only every DETECTION_INTERVAL (10) frames, and the
+# tracker counts every YOLO call as one "frame". The default buffer of
+# 30 therefore keeps a vanished object's ID alive for ~300 video frames,
+# so a different cup put in the same spot within ~10 seconds inherited
+# the old cup's ID. A buffer of 5 (~50 video frames) frees the ID sooner.
+# Objects that come back later are re-identified by appearance instead.
+
+tracker_type: bytetrack
+track_high_thresh: 0.25
+track_low_thresh: 0.1
+new_track_thresh: 0.25
+track_buffer: 5
+match_thresh: 0.8
+fuse_score: True

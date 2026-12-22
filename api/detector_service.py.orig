@@ -1,0 +1,3283 @@
+import os
+import cv2
+import re
+import time
+import threading
+import traceback
+from datetime import datetime
+
+import numpy as np
+import torch
+from transformers import AutoModel
+from ultralytics import YOLOE
+
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+# CCTV RTSP URL
+RTSP_URL = "rtsp://axxzron:aaron12345@192.168.100.86:554/stream1"
+
+YOLO_MODEL_PATH = "yoloe-26m-seg.pt"
+
+# CCTV resolution
+FRAME_WIDTH = 1280
+FRAME_HEIGHT = 720
+
+# Display resolution
+DISPLAY_WIDTH = 960
+DISPLAY_HEIGHT = 540
+
+# YOLOE settings
+IMG_SIZE = 416
+CONFIDENCE = 0.30
+IOU = 0.50
+
+# Filled from RegisteredObjects at runtime
+TARGET_CLASSES = []
+model_version = 0
+
+# How often (seconds) to check RegisteredObjects for new or removed names
+CLASS_REFRESH_SECONDS = 1
+
+# A detection cycle starts when at least this many NEW video frames have
+# arrived since the previous one started. Detection runs in a background
+# thread, so the video window never waits for it.
+DETECTION_INTERVAL = 10
+MAX_CSRT_ESTIMATIONS = 3
+
+# CPU threads PyTorch may use. Half the cores are left free for the video
+# window, the CSRT tracker and the stream reader, so they stay smooth
+# while the models run. Raise it if detection feels too slow, lower it
+# if the window still stutters (None = PyTorch's default).
+TORCH_THREADS = max(1, (os.cpu_count() or 2) // 2)
+
+# Folder for the most recent YOLO frame of each currently missing object
+LAST_SEEN_DIR = "last_seen"
+
+# ------------------------------------------------------------
+# VIDEO SOURCE FALLBACK
+# If the CCTV RTSP stream can't be reached (e.g. no Wi-Fi),
+# Memora switches to the local webcam and keeps checking
+# whether the CCTV has come back.
+# ------------------------------------------------------------
+
+# Webcam device index (0 = default camera)
+WEBCAM_INDEX = int(os.getenv("MEMORA_WEBCAM_INDEX", "0"))
+
+# RTSP connection attempts before falling back to the webcam
+RTSP_CONNECT_ATTEMPTS = 3
+
+# How long each RTSP connection attempt may take (milliseconds)
+RTSP_OPEN_TIMEOUT_MS = 5000
+
+# While on the webcam, try RTSP again every this many seconds
+RTSP_RETRY_INTERVAL = 30
+
+# ------------------------------------------------------------
+# RE-IDENTIFICATION SETTINGS
+# Used only when ByteTrack hands out an ID Memora hasn't seen
+# for that class. Best-effort matching, NOT guaranteed identity.
+# ------------------------------------------------------------
+
+# Appearance matters most; overlap is only a small bonus, because an
+# object that was moved has no overlap with where it used to be.
+WEIGHT_IOU = 0.15
+WEIGHT_APPEARANCE = 0.85
+
+# A candidate must reach this appearance similarity (0..1)
+MIN_APPEARANCE_SIMILARITY = 0.60
+
+# ...and this combined score to be accepted as the same object
+MIN_MATCH_SCORE = 0.50
+
+# ByteTrack only looks at box overlap and motion, so it can give the same
+# ID to two DIFFERENT objects (e.g. one cup is removed and another is put
+# in the same spot). A ByteTrack ID match for an object that was NOT
+# continuously visible is therefore only trusted if the detection also
+# looks like the object it would be matched to.
+BYTETRACK_VERIFY_SIMILARITY = 0.55
+
+# ...but if the object was seen in the previous detection cycle and is
+# still in (almost) the same place (IoU at least this), it is the same
+# physical object even if a hand or a new angle changed how it looks.
+BYTETRACK_TRUST_IOU = 0.50
+
+# An object that is currently being tracked is still visible where its
+# box is, so it can't also be the new object that appeared elsewhere.
+# A tracked object can only be re-matched to a detection overlapping it
+# by at least this much (IoU). Objects that are lost have no such limit.
+MIN_IOU_FOR_TRACKED_OBJECT = 0.30
+
+# If the best candidate isn't at least this much better than the
+# runner-up, the match is ambiguous (e.g. two similar-looking cups) and a
+# NEW object is created instead of guessing.
+MATCH_MARGIN = 0.05
+
+# Appearance model: DINOv2 embeddings (Hugging Face transformers).
+# "facebook/dinov2-small" is light enough for CPU; use
+# "facebook/dinov2-base" for better accuracy on a GPU.
+EMBEDDING_MODEL = "facebook/dinov2-small"
+
+# Crops are padded to a square and resized to this (multiple of 14)
+EMBEDDING_INPUT_SIZE = 224
+
+# Appearance vector = DINOv2 part + a small colour part (W_DINO + W_COLOR = 1).
+# Set W_DINO = 1.0 to turn the colour part off.
+W_DINO = 0.85
+W_COLOR = 1.0 - W_DINO
+
+# HSV histogram bins (H, S, V) for the colour part
+COLOR_BINS = (12, 3, 3)
+
+# Use the YOLOE segmentation mask to remove the background from a crop.
+# A mask covering less than this fraction of its box is ignored.
+MASK_MIN_COVERAGE = 0.15
+
+# Each object keeps a gallery of its most DIFFERENT recent views and is
+# compared against the closest one (handles different viewing angles).
+APPEARANCE_GALLERY_SIZE = 12
+
+# A new view this dissimilar to every stored view is probably a bad crop
+# (a hand, a wrong box) and is not added to the gallery...
+GALLERY_MIN_SIMILARITY = 0.40
+
+# ...unless it happens this many times in a row (then the stored views
+# were the bad ones, so the new look replaces them).
+GALLERY_MAX_REJECTS = 5
+
+# A new view this similar to a stored one just refreshes that stored view
+GALLERY_DUPLICATE_SIMILARITY = 0.93
+
+# Print IoU / appearance scores for every candidate pair (for tuning)
+DEBUG_REID = False
+
+# Ignore crops smaller than this (pixels): too blurry to embed
+MIN_CROP_SIZE = 24
+
+# ------------------------------------------------------------
+# REGISTERED OBJECT MATCHING
+# A live or last-seen object only counts as the user's registered
+# object if its appearance is at least this similar (0..1)
+# to the photo they registered. Starting guess: tune with DEBUG_REID.
+# ------------------------------------------------------------
+REGISTERED_MATCH_THRESHOLD = 0.65
+
+# A registered object is compared with the NEWEST views of a tracked
+# object (this many detection cycles), not with everything it has ever
+# looked like. Otherwise, if a different object replaces yours under the
+# same track, the old views would still match your photo.
+RECENT_VIEWS = 3
+
+# Several registered objects can look alike (two cups). A tracked object
+# is credited to the registered object it looks MOST like:
+#  - at query time, it is ignored for a registered object if another
+#    registered object of the same class matches it better by more than
+#    this margin
+#  - when a last-seen record is saved, the best registered object must
+#    beat the runner-up by at least this margin, otherwise the match is
+#    too close to call and nothing is saved
+REGISTERED_MARGIN = 0.03
+
+# Confidence used to find the object inside a registered photo
+REFERENCE_CONFIDENCE = 0.25
+
+# A registered photo is also embedded as small, blurry copies (object's
+# longest side in pixels) to look like tiny CCTV crops, and the vectors
+# are averaged.
+REFERENCE_SIM_SIZES = (64, 112)
+
+# Extra margin kept around the object when it is cropped out of the
+# registered photo (fraction of the box size)
+REFERENCE_CROP_PADDING = 0.08
+
+# ------------------------------------------------------------
+# BYTETRACK CONFIG
+# memora_bytetrack.yaml (next to this file) uses a shorter ID memory
+# than the default. Falls back to Ultralytics' default if missing.
+# ------------------------------------------------------------
+_MEMORA_TRACKER_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "memora_bytetrack.yaml"
+)
+
+if os.path.exists(_MEMORA_TRACKER_PATH):
+    TRACKER_CONFIG = _MEMORA_TRACKER_PATH
+else:
+    TRACKER_CONFIG = "bytetrack.yaml"
+    print(
+        "[TRACKER] memora_bytetrack.yaml not found next to the detector; "
+        "using the default bytetrack.yaml."
+    )
+
+
+# ============================================================
+# OPENCV CONFIGURATION
+# ============================================================
+
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
+    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay"
+)
+
+cv2.setNumThreads(1)
+
+
+# ============================================================
+# SHARED STATE
+# ============================================================
+
+service_started = False
+service_starting = False
+
+service_lock = threading.Lock()
+
+yolo_model = None
+embedder = None
+stream = None
+
+# Second YOLOE copy used only to crop registered photos, so it never
+# interferes with the tracking model running in the detector thread.
+reference_detector = None
+reference_lock = threading.Lock()
+
+# Called (in a worker thread) whenever an object is saved as "last seen"
+last_seen_callback = None
+
+# Snapshot of the latest tracking state, published by the detector
+# loop once per frame and read by submit_query() from other threads.
+state_lock = threading.Lock()
+
+shared_state = {
+    "frame": None,      # latest clean (un-annotated) frame
+    "source": None,     # "RTSP" or "WEBCAM"
+    "objects": []       # light copies of every tracked object
+}
+
+
+# ============================================================
+# RTSP STREAM READER
+# ============================================================
+
+class VideoSourceReader:
+    """
+    Reads frames from the CCTV RTSP stream. If RTSP is unavailable,
+    falls back to the local webcam and periodically retries RTSP.
+    The active source name ("RTSP" or "WEBCAM") is in self.source.
+    """
+
+    def __init__(self, url, webcam_index):
+
+        self.url = url
+        self.webcam_index = webcam_index
+        self.latest_frame = None
+        self.source = None
+
+        # Counts published frames, so readers can tell a NEW frame
+        # from the one they already have
+        self.frame_id = 0
+
+        self.lock = threading.Lock()
+        self.running = False
+        self.thread = None
+
+    def start(self):
+
+        self.running = True
+
+        self.thread = threading.Thread(
+            target=self._update,
+            daemon=True,
+            name="MemoraVideoReader"
+        )
+
+        self.thread.start()
+
+        return self
+
+    # --------------------------------------------------------
+    # OPEN HELPERS
+    # --------------------------------------------------------
+
+    def _open_rtsp(self, attempts):
+
+        for attempt in range(1, attempts + 1):
+
+            if not self.running:
+                return None
+
+            try:
+                cap = cv2.VideoCapture(
+                    self.url,
+                    cv2.CAP_FFMPEG,
+                    [
+                        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+                        RTSP_OPEN_TIMEOUT_MS,
+                        cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+                        RTSP_OPEN_TIMEOUT_MS
+                    ]
+                )
+            except TypeError:
+                # Older OpenCV without the params argument
+                cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
+
+            if cap.isOpened():
+
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+                return cap
+
+            cap.release()
+
+            print(
+                f"Unable to connect to CCTV "
+                f"(attempt {attempt}/{attempts})."
+            )
+
+            time.sleep(1)
+
+        return None
+
+    def _open_webcam(self):
+
+        cap = cv2.VideoCapture(self.webcam_index)
+
+        if not cap.isOpened():
+
+            cap.release()
+
+            return None
+
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        return cap
+
+    def _publish(self, frame, source):
+
+        # Every consumer (window, CSRT, YOLOE) gets the same size
+        if frame.shape[1] != FRAME_WIDTH or frame.shape[0] != FRAME_HEIGHT:
+
+            frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT))
+
+        with self.lock:
+
+            self.latest_frame = frame
+            self.source = source
+            self.frame_id += 1
+
+    # --------------------------------------------------------
+    # READ LOOPS
+    # --------------------------------------------------------
+
+    def _read_rtsp_until_failure(self, cap):
+
+        while self.running:
+
+            ret, frame = cap.read()
+
+            if not ret:
+
+                print("CCTV stream interrupted.")
+
+                return
+
+            self._publish(frame, "RTSP")
+
+    def _read_webcam_until_rtsp_returns(self, cap):
+        """
+        Read the webcam. Every RTSP_RETRY_INTERVAL seconds, probe
+        the CCTV. Returns an open RTSP capture if it came back,
+        or None if the webcam failed first.
+        """
+
+        last_probe = time.time()
+
+        while self.running:
+
+            ret, frame = cap.read()
+
+            if not ret:
+
+                print("Webcam stream interrupted.")
+
+                return None
+
+            self._publish(frame, "WEBCAM")
+
+            if time.time() - last_probe >= RTSP_RETRY_INTERVAL:
+
+                last_probe = time.time()
+
+                rtsp_cap = self._open_rtsp(1)
+
+                if rtsp_cap is not None:
+
+                    print("CCTV is back. Switching from webcam to RTSP.")
+
+                    return rtsp_cap
+
+        return None
+
+    # --------------------------------------------------------
+    # MAIN THREAD
+    # --------------------------------------------------------
+
+    def _update(self):
+
+        rtsp_cap = None
+
+        while self.running:
+
+            if rtsp_cap is None:
+
+                rtsp_cap = self._open_rtsp(RTSP_CONNECT_ATTEMPTS)
+
+            # ---------- CCTV available ----------
+            if rtsp_cap is not None:
+
+                print("RTSP connected!")
+
+                self._read_rtsp_until_failure(rtsp_cap)
+
+                rtsp_cap.release()
+
+                rtsp_cap = None
+
+                time.sleep(1)
+
+                continue
+
+            # ---------- CCTV unavailable: use webcam ----------
+            print("CCTV unavailable. Falling back to webcam...")
+
+            webcam = self._open_webcam()
+
+            if webcam is None:
+
+                print("Webcam unavailable too. Retrying...")
+
+                time.sleep(2)
+
+                continue
+
+            print(f"Webcam connected (index {self.webcam_index}).")
+
+            rtsp_cap = self._read_webcam_until_rtsp_returns(webcam)
+
+            webcam.release()
+
+    def read(self):
+
+        with self.lock:
+
+            if self.latest_frame is None:
+                return None
+
+            return self.latest_frame.copy()
+
+    def peek(self):
+        """
+        Like read_with_info(), but WITHOUT copying the frame:
+            (frame, frame_id, "RTSP" / "WEBCAM")
+        frame is None if nothing has arrived yet.
+
+        The frame is shared, so it is READ-ONLY: never draw on it or
+        modify it (resize or copy first). A new frame is a new array, so
+        a frame you hold stays valid.
+        """
+
+        with self.lock:
+
+            return self.latest_frame, self.frame_id, self.source
+
+    def read_with_info(self):
+        """
+        Newest frame together with its frame number and the source
+        it came from, read at the same moment:
+            (frame copy, frame_id, "RTSP" / "WEBCAM")
+        frame is None if nothing has arrived yet.
+        """
+
+        with self.lock:
+
+            if self.latest_frame is None:
+                return None, self.frame_id, self.source
+
+            return (
+                self.latest_frame.copy(),
+                self.frame_id,
+                self.source
+            )
+
+    def stop(self):
+
+        self.running = False
+
+        if self.thread:
+
+            self.thread.join(timeout=2)
+
+
+# ============================================================
+# CSRT TRACKER
+# ============================================================
+
+def ensure_csrt_available():
+    """Raise early if OpenCV has no CSRT tracker."""
+
+    if hasattr(cv2, "TrackerCSRT_create"):
+        return
+
+    if hasattr(cv2, "legacy") and hasattr(
+        cv2.legacy,
+        "TrackerCSRT_create"
+    ):
+        return
+
+    raise RuntimeError(
+        "CSRT unavailable. Install opencv-contrib-python."
+    )
+
+
+def create_csrt_tracker(frame, bbox):
+
+    x1, y1, x2, y2 = map(int, bbox)
+
+    width = x2 - x1
+    height = y2 - y1
+
+    if width <= 0 or height <= 0:
+        return None
+
+    if hasattr(cv2, "TrackerCSRT_create"):
+
+        tracker = cv2.TrackerCSRT_create()
+
+    elif hasattr(cv2, "legacy") and hasattr(
+        cv2.legacy,
+        "TrackerCSRT_create"
+    ):
+
+        tracker = cv2.legacy.TrackerCSRT_create()
+
+    else:
+
+        raise RuntimeError(
+            "CSRT unavailable. Install opencv-contrib-python."
+        )
+
+    tracker.init(frame, (x1, y1, width, height))
+
+    return tracker
+
+
+# ============================================================
+# MODEL + CLASS NAME HELPERS
+# ============================================================
+
+def load_yoloe(names):
+    """
+    Load YOLOE and set custom text prompt classes.
+    """
+
+    model = YOLOE(YOLO_MODEL_PATH)
+
+    model.set_classes(list(names))
+
+    return model
+
+
+def apply_target_classes(names):
+    """Build a new model, then swap it in. Detection keeps running meanwhile."""
+
+    global yolo_model, TARGET_CLASSES, model_version
+
+    model = load_yoloe(names) if names else None
+
+    yolo_model = model
+    TARGET_CLASSES = list(names)
+    model_version += 1
+
+    print(f"[CLASSES] Now detecting: {TARGET_CLASSES}")
+
+
+def normalise_name(name):
+    """The registered name, lowercased with extra spaces removed."""
+    return " ".join(str(name).lower().split())
+
+
+def registered_names():
+    """Every name in RegisteredObjects, from all users."""
+    from django.db import close_old_connections
+    from .models import RegisteredObjects
+
+    close_old_connections()
+
+    names = RegisteredObjects.objects.values_list("name", flat=True)
+
+    return sorted({normalise_name(n) for n in names} - {""})
+
+
+def refresh_target_classes():
+    """Reload YOLOE only if the registered names have changed."""
+
+    try:
+        names = registered_names()
+
+        if yolo_model is None and not names:
+            return
+
+        if names != TARGET_CLASSES:
+            apply_target_classes(names)
+
+    except Exception:
+        print("[CLASSES] Could not load registered names; will retry.")
+        traceback.print_exc()
+
+
+def watch_registered_names(stopped):
+
+    while not stopped.wait(CLASS_REFRESH_SECONDS):
+        refresh_target_classes()
+
+
+def get_class_name(class_name):
+    return str(class_name)
+
+# ============================================================
+# APPEARANCE + OVERLAP HELPERS
+# ============================================================
+
+class AppearanceEmbedder:
+    """
+    Turns an object crop into ONE L2-normalised vector:
+
+        [ DINOv2 (CLS + mask-weighted patch average) | HSV colour ]
+
+    The background is blanked with the YOLOE segmentation mask, so only
+    the object itself is compared. The dot product of two vectors equals
+        W_DINO * dino_similarity + W_COLOR * colour_similarity.
+    """
+
+    PATCH = 14
+
+    def __init__(self):
+
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        # embed() is called from the detector thread AND request threads
+        self.lock = threading.Lock()
+
+        self.model = AutoModel.from_pretrained(
+            EMBEDDING_MODEL
+        ).to(self.device).eval()
+
+        self.mean = np.array(
+            [0.485, 0.456, 0.406],
+            dtype=np.float32
+        )
+
+        self.std = np.array(
+            [0.229, 0.224, 0.225],
+            dtype=np.float32
+        )
+
+        self.grid = EMBEDDING_INPUT_SIZE // self.PATCH
+
+        # Length of the vectors this embedder produces
+        self.dim = (
+            2 * int(self.model.config.hidden_size)
+            + int(np.prod(COLOR_BINS))
+        )
+
+        # ImageNet-mean colour (BGR): neutral for padding and for the
+        # removed background
+        self.fill = (104, 116, 124)
+
+        print(
+            f"Appearance model loaded: {EMBEDDING_MODEL} "
+            f"on {self.device} (vector length {self.dim})"
+        )
+
+    # --------------------------------------------------------
+
+    def _color_vector(self, crop, mask):
+        """
+        HSV histogram of the object pixels, square-rooted so the vector
+        has unit length and a dot product = Bhattacharyya similarity
+        (fairly robust to small lighting changes).
+        """
+
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+
+        hist = cv2.calcHist(
+            [hsv],
+            [0, 1, 2],
+            mask,
+            list(COLOR_BINS),
+            [0, 180, 0, 256, 0, 256]
+        ).flatten().astype(np.float32)
+
+        total = float(hist.sum())
+
+        if total <= 0:
+
+            hist = np.ones_like(hist)
+            total = float(hist.sum())
+
+        return np.sqrt(hist / total)
+
+    def _prepare(self, frame, bbox, polygon):
+        """
+        Crop -> remove background (if a mask is available) -> pad to a
+        square (so long objects like remotes aren't cut off or
+        stretched) -> resize -> normalise.
+
+        Returns (CHW array, patch weights, colour vector) or None.
+        """
+
+        height, width = frame.shape[:2]
+
+        x1, y1, x2, y2 = map(int, bbox)
+
+        x1 = max(0, min(x1, width - 1))
+        y1 = max(0, min(y1, height - 1))
+        x2 = max(0, min(x2, width))
+        y2 = max(0, min(y2, height))
+
+        if (x2 - x1) < MIN_CROP_SIZE or (y2 - y1) < MIN_CROP_SIZE:
+            return None
+
+        crop = frame[y1:y2, x1:x2].copy()
+
+        crop_h, crop_w = crop.shape[:2]
+
+        # ---- object mask from the YOLOE segmentation polygon ----
+        mask = None
+
+        if polygon is not None and len(polygon) >= 3:
+
+            m = np.zeros((crop_h, crop_w), dtype=np.uint8)
+
+            points = np.round(
+                np.asarray(polygon, dtype=np.float32) - [x1, y1]
+            ).astype(np.int32)
+
+            cv2.fillPoly(m, [points], 255)
+
+            if (m > 0).mean() >= MASK_MIN_COVERAGE:
+
+                # small dilation so object edges aren't cut off
+                mask = cv2.dilate(m, np.ones((5, 5), np.uint8))
+
+        color = self._color_vector(crop, mask)
+
+        if mask is not None:
+            crop[mask == 0] = self.fill
+
+        # ---- pad to a square ----
+        side = max(crop_h, crop_w)
+
+        canvas = np.full((side, side, 3), self.fill, dtype=np.uint8)
+
+        weight = np.zeros((side, side), dtype=np.float32)
+
+        offset_y = (side - crop_h) // 2
+        offset_x = (side - crop_w) // 2
+
+        canvas[
+            offset_y:offset_y + crop_h,
+            offset_x:offset_x + crop_w
+        ] = crop
+
+        # Patch weights: 1 on the object, 0 on padding / background
+        weight[
+            offset_y:offset_y + crop_h,
+            offset_x:offset_x + crop_w
+        ] = 1.0 if mask is None else (mask > 0).astype(np.float32)
+
+        canvas = cv2.resize(
+            canvas,
+            (EMBEDDING_INPUT_SIZE, EMBEDDING_INPUT_SIZE),
+            interpolation=cv2.INTER_AREA
+        )
+
+        weight = cv2.resize(
+            weight,
+            (self.grid, self.grid),
+            interpolation=cv2.INTER_AREA
+        ).flatten()
+
+        rgb = cv2.cvtColor(
+            canvas,
+            cv2.COLOR_BGR2RGB
+        ).astype(np.float32) / 255.0
+
+        rgb = (rgb - self.mean) / self.std
+
+        return rgb.transpose(2, 0, 1), weight, color
+
+    @torch.no_grad()
+    def embed(self, frame, bboxes, polygons=None):
+        """
+        Embed several crops in ONE forward pass.
+
+        polygons: optional list aligned with bboxes holding each
+        object's YOLOE mask polygon (frame coordinates) or None.
+
+        Returns a list aligned with bboxes; unusable crops give None.
+        """
+
+        if polygons is None:
+            polygons = [None] * len(bboxes)
+
+        results = [None] * len(bboxes)
+
+        tensors = []
+        weights = []
+        colors = []
+        indices = []
+
+        for i, (bbox, polygon) in enumerate(zip(bboxes, polygons)):
+
+            prepared = self._prepare(frame, bbox, polygon)
+
+            if prepared is None:
+                continue
+
+            array, weight, color = prepared
+
+            tensors.append(array)
+            weights.append(weight)
+            colors.append(color)
+            indices.append(i)
+
+        if not tensors:
+            return results
+
+        normalize = torch.nn.functional.normalize
+
+        batch = torch.from_numpy(np.stack(tensors)).to(self.device)
+
+        patch_weights = torch.from_numpy(
+            np.stack(weights)
+        ).to(self.device) + 1e-6
+
+        with self.lock:
+
+            tokens = self.model(pixel_values=batch).last_hidden_state
+
+        # CLS token = global look; masked patch average = local detail
+        cls_token = normalize(tokens[:, 0], dim=1)
+
+        patches = tokens[:, -self.grid * self.grid:]
+
+        pooled = (
+            patches * patch_weights.unsqueeze(-1)
+        ).sum(dim=1) / patch_weights.sum(dim=1, keepdim=True)
+
+        pooled = normalize(pooled, dim=1)
+
+        dino = normalize(
+            torch.cat([cls_token, pooled], dim=1),
+            dim=1
+        ).cpu().numpy()
+
+        for slot, index in enumerate(indices):
+
+            results[index] = np.concatenate([
+                np.sqrt(W_DINO) * dino[slot],
+                np.sqrt(W_COLOR) * colors[slot]
+            ]).astype(np.float32)
+
+        return results
+
+
+def is_current_embedding(vector):
+    """
+    True if a stored registered-photo embedding was made by the current
+    appearance model (same vector length). Older embeddings must be
+    recomputed with compute_reference_embedding().
+    """
+
+    if vector is None or embedder is None:
+        return False
+
+    array = np.asarray(vector)
+
+    # one vector, or a 2-D array holding several views of one object
+    if array.ndim == 1:
+        return array.shape[0] == embedder.dim
+
+    if array.ndim == 2:
+        return array.shape[0] > 0 and array.shape[1] == embedder.dim
+
+    return False
+
+
+def appearance_similarity(embedding, gallery):
+    """
+    Similarity (0..1) between a new embedding and an object's gallery
+    of remembered views (best match wins). Vectors of a different
+    length (old stored embeddings) are ignored.
+    """
+
+    if embedding is None or not gallery:
+        return 0.0
+
+    # one vector, or a 2-D array holding several views of one object
+    views = np.asarray(embedding, dtype=np.float32)
+
+    if views.ndim == 1:
+        views = views[None, :]
+
+    scores = [
+        float((views @ stored).max())
+        for stored in gallery
+        if stored.shape == views.shape[1:]
+    ]
+
+    if not scores:
+        return 0.0
+
+    return max(0.0, min(1.0, max(scores)))
+
+
+def similarity_parts(embedding, gallery):
+    """
+    Debug helper. Returns (total, dino, colour) for the best matching pair
+    of vectors, so you can see WHICH part gives a high score.
+    """
+
+    if embedding is None or not gallery:
+        return 0.0, 0.0, 0.0
+
+    views = np.asarray(embedding, dtype=np.float32)
+
+    if views.ndim == 1:
+        views = views[None, :]
+
+    split = views.shape[1] - int(np.prod(COLOR_BINS))
+
+    best = None
+
+    for stored in gallery:
+
+        if stored.shape != views.shape[1:]:
+            continue
+
+        scores = views @ stored
+
+        index = int(np.argmax(scores))
+
+        if best is None or scores[index] > best[0]:
+            best = (float(scores[index]), views[index], stored)
+
+    if best is None:
+        return 0.0, 0.0, 0.0
+
+    total, view, stored = best
+
+    dino = (
+        float(np.dot(view[:split], stored[:split])) / W_DINO
+        if W_DINO > 0 else 0.0
+    )
+
+    colour = (
+        float(np.dot(view[split:], stored[split:])) / W_COLOR
+        if W_COLOR > 0 else 0.0
+    )
+
+    return total, dino, colour
+
+
+def update_appearance(obj, embedding):
+    """
+    Keep a gallery of DIFFERENT views of the object:
+      - a crop that looks nothing like the object (hand, wrong box)
+        is skipped
+      - a near-duplicate of a stored view refreshes that view
+      - a genuinely new view is added (the first view is always kept)
+    """
+
+    if embedding is None:
+        return
+
+    gallery = obj["appearance"]
+
+    if not gallery:
+
+        gallery.append(embedding)
+
+        return
+
+    similarities = [
+        float(np.dot(embedding, stored))
+        for stored in gallery
+        if stored.shape == embedding.shape
+    ]
+
+    if not similarities:
+
+        # Gallery holds vectors of another length: start over
+        obj["appearance"] = [embedding]
+
+        return
+
+    best = max(similarities)
+
+    if best < GALLERY_MIN_SIMILARITY:
+
+        # Probably a bad crop. If it keeps happening, the stored views
+        # were the bad ones, so accept the new look.
+        rejects = obj.get("appearance_rejects", 0) + 1
+
+        obj["appearance_rejects"] = rejects
+
+        if rejects >= GALLERY_MAX_REJECTS:
+
+            obj["appearance"] = [embedding]
+            obj["appearance_rejects"] = 0
+
+        return
+
+    obj["appearance_rejects"] = 0
+
+    if best >= GALLERY_DUPLICATE_SIMILARITY:
+
+        gallery[similarities.index(best)] = embedding
+
+        return
+
+    gallery.append(embedding)
+
+    if len(gallery) > APPEARANCE_GALLERY_SIZE:
+
+        # drop the oldest, but keep the first view
+        gallery.pop(1)
+
+
+def push_recent_appearance(obj, embedding):
+    """Remember the newest RECENT_VIEWS embeddings of an object."""
+
+    if embedding is None:
+        return
+
+    recent = obj["recent_appearance"]
+
+    recent.append(embedding)
+
+    del recent[:-RECENT_VIEWS]
+
+
+def compute_iou(box_a, box_b):
+
+    ax1, ay1, ax2, ay2 = box_a
+    bx1, by1, bx2, by2 = box_b
+
+    inter_x1 = max(ax1, bx1)
+    inter_y1 = max(ay1, by1)
+    inter_x2 = min(ax2, bx2)
+    inter_y2 = min(ay2, by2)
+
+    inter_w = max(0.0, inter_x2 - inter_x1)
+    inter_h = max(0.0, inter_y2 - inter_y1)
+
+    intersection = inter_w * inter_h
+
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+
+    union = area_a + area_b - intersection
+
+    if union <= 0:
+        return 0.0
+
+    return intersection / union
+
+
+# ============================================================
+# OBJECT CREATION
+# ============================================================
+
+def create_object(object_id, class_id):
+
+    return {
+
+        # Permanent internal Memora ID
+        "object_id": object_id,
+
+        "class_id": class_id,
+
+        "tracker": None,
+
+        "bbox": None,
+
+        "status": "WAITING",
+
+        "missed": 0,
+
+        # Most recent ByteTrack ID linked to this object
+        "yolo_id": None,
+
+        # Gallery of recent appearance embeddings for re-identification
+        "appearance": [],
+
+        # The newest few embeddings only (RECENT_VIEWS). This is what the
+        # object looks like NOW / just before it was lost.
+        "recent_appearance": [],
+
+        # How many times in a row a view was rejected as a bad crop
+        "appearance_rejects": 0,
+
+        # Last frame actually detected by YOLO
+        "last_yolo_frame": None,
+        "last_yolo_bbox": None,
+
+        # Wall-clock time of the most recent YOLO detection
+        "last_detected_at": None,
+
+        # Video source ("RTSP" / "WEBCAM") of the most recent detection
+        "last_source": None,
+
+        # Last-seen image state
+        "last_seen_saved": False,
+        "last_seen_path": None
+
+    }
+
+
+# ============================================================
+# DETECTION -> OBJECT MATCHING
+# ============================================================
+
+def match_detections_to_objects(detections, objects):
+    """
+    Decide which Memora object each YOLO detection belongs to.
+
+    Order of matching:
+      1. ByteTrack ID (same class, same yolo_id). Trusted outright if
+         the object was visible last cycle and is still in the same
+         place; otherwise it must also look like the object.
+      2. Combined bounding-box overlap + appearance score, for
+         detections whose ByteTrack ID is new to Memora.
+      3. Anything still unmatched becomes a new object.
+
+    Returns:
+        assignments: {detection_index: object_id or None}
+        (None means "create a new object")
+    """
+
+    assignments = {}
+    claimed_objects = set()
+
+    # (detection, object) pairs ByteTrack linked but appearance rejected
+    rejected_pairs = set()
+
+    # ----------------------------------------------------
+    # STEP 1: ByteTrack ID matching
+    # ----------------------------------------------------
+
+    for det_index, det in enumerate(detections):
+
+        if det["yolo_id"] is None:
+            continue
+
+        for object_id, obj in objects.items():
+
+            if object_id in claimed_objects:
+                continue
+
+            if obj["class_id"] != det["class_id"]:
+                continue
+
+            if obj["yolo_id"] == det["yolo_id"]:
+
+                reference_bbox = obj["bbox"]
+
+                if reference_bbox is None:
+                    reference_bbox = obj["last_yolo_bbox"]
+
+                # Seen in the previous cycle and still in (almost) the
+                # same place: it's the same physical object, even if a
+                # hand or a new angle changed how it looks.
+                continuous = (
+                    obj["missed"] == 0
+                    and reference_bbox is not None
+                    and compute_iou(det["bbox"], reference_bbox)
+                    >= BYTETRACK_TRUST_IOU
+                )
+
+                # Otherwise verify by appearance (only possible if both
+                # sides have an embedding; else trust ByteTrack).
+                if (
+                    not continuous
+                    and det["appearance"] is not None
+                    and obj["appearance"]
+                ):
+
+                    verify_score = appearance_similarity(
+                        det["appearance"],
+                        obj["appearance"]
+                    )
+
+                    if verify_score < BYTETRACK_VERIFY_SIMILARITY:
+
+                        print(
+                            f"[ID CHECK] ByteTrack ID {det['yolo_id']} "
+                            f"points to ID:{object_id}, but it looks "
+                            f"different (similarity {verify_score:.2f}). "
+                            "Not matching."
+                        )
+
+                        rejected_pairs.add((det_index, object_id))
+
+                        break
+
+                assignments[det_index] = object_id
+                claimed_objects.add(object_id)
+
+                break
+
+    # ----------------------------------------------------
+    # STEP 2: overlap + appearance matching
+    # ----------------------------------------------------
+
+    candidate_pairs = []
+
+    for det_index, det in enumerate(detections):
+
+        if det_index in assignments:
+            continue
+
+        for object_id, obj in objects.items():
+
+            if object_id in claimed_objects:
+                continue
+
+            if obj["class_id"] != det["class_id"]:
+                continue
+
+            # Use the current CSRT box if tracking, otherwise the
+            # last place YOLO actually saw the object.
+            reference_bbox = obj["bbox"]
+
+            if reference_bbox is None:
+                reference_bbox = obj["last_yolo_bbox"]
+
+            iou_score = 0.0
+
+            if reference_bbox is not None:
+                iou_score = compute_iou(det["bbox"], reference_bbox)
+
+            if (det_index, object_id) in rejected_pairs:
+                continue
+
+            # A tracked object is still visible where its box is: it
+            # can't be a new object that appeared somewhere else.
+            if (
+                obj["bbox"] is not None
+                and iou_score < MIN_IOU_FOR_TRACKED_OBJECT
+            ):
+                continue
+
+            app_score = appearance_similarity(
+                det["appearance"],
+                obj["appearance"]
+            )
+
+            if DEBUG_REID:
+                print(
+                    f"[RE-ID DEBUG] det {det_index} vs object "
+                    f"ID:{object_id}: iou={iou_score:.2f} "
+                    f"app={app_score:.2f}"
+                )
+
+            if app_score < MIN_APPEARANCE_SIMILARITY:
+                continue
+
+            score = (
+                WEIGHT_IOU * iou_score
+                + WEIGHT_APPEARANCE * app_score
+            )
+
+            if score < MIN_MATCH_SCORE:
+                continue
+
+            candidate_pairs.append((score, det_index, object_id))
+
+    # Ambiguity check: if a detection fits two objects almost equally
+    # well, don't guess: it becomes a new object.
+    scores_by_detection = {}
+
+    for score, det_index, object_id in candidate_pairs:
+        scores_by_detection.setdefault(det_index, []).append(score)
+
+    ambiguous = set()
+
+    for det_index, scores in scores_by_detection.items():
+
+        ordered = sorted(scores, reverse=True)
+
+        if len(ordered) > 1 and ordered[0] - ordered[1] < MATCH_MARGIN:
+
+            ambiguous.add(det_index)
+
+            print(
+                f"[RE-ID] Detection {det_index} is ambiguous between "
+                "similar objects; creating a new object."
+            )
+
+    candidate_pairs = [
+        pair for pair in candidate_pairs
+        if pair[1] not in ambiguous
+    ]
+
+    # Best matches first; each detection/object used at most once
+    candidate_pairs.sort(reverse=True)
+
+    for score, det_index, object_id in candidate_pairs:
+
+        if det_index in assignments:
+            continue
+
+        if object_id in claimed_objects:
+            continue
+
+        assignments[det_index] = object_id
+        claimed_objects.add(object_id)
+
+        print(
+            f"[RE-ID] Detection matched to object "
+            f"ID:{object_id} (score {score:.2f})"
+        )
+
+    # ----------------------------------------------------
+    # STEP 3: unmatched detections get a new object
+    # ----------------------------------------------------
+
+    for det_index in range(len(detections)):
+
+        if det_index not in assignments:
+            assignments[det_index] = None
+
+    return assignments
+
+
+def assign_yolo_id(objects, obj, yolo_id):
+    """
+    Link a ByteTrack ID to an object, and unlink it from any other
+    object that still holds it, so one ID never points to two objects.
+    """
+
+    if yolo_id is not None:
+
+        for other in objects.values():
+
+            if other is not obj and other["yolo_id"] == yolo_id:
+                other["yolo_id"] = None
+
+    obj["yolo_id"] = yolo_id
+
+
+# ============================================================
+# LAST-SEEN IMAGE MANAGEMENT
+# ============================================================
+
+def delete_last_seen_image(obj):
+    """
+    Delete ONLY this object's previously saved last-seen image
+    when YOLO detects the object again.
+    """
+
+    image_path = obj.get("last_seen_path")
+
+    if image_path and os.path.exists(image_path):
+        try:
+            os.remove(image_path)
+            print(f"[LAST SEEN] Deleted old image: {image_path}")
+        except OSError as e:
+            print(f"[LAST SEEN] Could not delete {image_path}: {e}")
+            return False
+
+    obj["last_seen_saved"] = False
+    obj["last_seen_path"] = None
+
+    return True
+
+
+def render_last_seen_frame(obj):
+    """
+    Build the "last seen" picture for an object: the full frame from
+    its most recent YOLO detection with its box drawn in red.
+    Returns None if no YOLO frame is available.
+    """
+
+    last_frame = obj.get("last_yolo_frame")
+    last_bbox = obj.get("last_yolo_bbox")
+
+    if last_frame is None or last_bbox is None:
+        return None
+
+    output = last_frame.copy()
+
+    x1, y1, x2, y2 = map(int, last_bbox)
+
+    # Keep coordinates inside the image
+    height, width = output.shape[:2]
+    x1 = max(0, min(x1, width - 1))
+    y1 = max(0, min(y1, height - 1))
+    x2 = max(0, min(x2, width - 1))
+    y2 = max(0, min(y2, height - 1))
+
+    class_name = get_class_name(obj["class_id"])
+
+    cv2.rectangle(output, (x1, y1), (x2, y2), (0, 0, 255), 2)
+
+    cv2.putText(
+        output,
+        f"{class_name} | ID:{obj['object_id']} | LAST SEEN",
+        (x1, max(y1 - 10, 20)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (0, 0, 255),
+        2
+    )
+
+    return output
+
+
+def save_last_seen_image(obj):
+    """
+    Save the frame captured at this object's most recent YOLO
+    detection. CSRT-estimated frames are deliberately NOT used.
+    """
+
+    if obj.get("last_seen_saved"):
+        return
+
+    class_id = obj["class_id"]
+    object_id = obj["object_id"]
+
+    last_frame = obj.get("last_yolo_frame")
+    last_bbox = obj.get("last_yolo_bbox")
+
+    if last_frame is None or last_bbox is None:
+        print(
+            f"[LAST SEEN] Cannot save object {object_id}: "
+            "no previous YOLO frame is available."
+        )
+        return
+
+    os.makedirs(LAST_SEEN_DIR, exist_ok=True)
+
+    class_name = get_class_name(class_id)
+
+    output = render_last_seen_frame(obj)
+
+    image_path = os.path.join(
+        LAST_SEEN_DIR,
+        f"object_{object_id}_last_seen.jpg"
+    )
+
+    try:
+        saved = cv2.imwrite(image_path, output)
+
+        if not saved:
+            print(f"[LAST SEEN] Failed to write image: {image_path}")
+            return
+
+        obj["last_seen_saved"] = True
+        obj["last_seen_path"] = image_path
+
+        print(
+            f"[LAST SEEN] Saved {class_name} "
+            f"(ID:{object_id}) -> {image_path}"
+        )
+
+        notify_last_seen(obj, output)
+
+    except Exception as e:
+        print(f"[LAST SEEN] Save error for object {object_id}: {e}")
+
+
+# ============================================================
+# SOURCE SWITCH HANDLING
+# ============================================================
+
+def reset_tracking_for_new_source(objects):
+    """
+    When the video source changes (RTSP <-> webcam) the old CSRT
+    boxes no longer apply to the new view. Memora IDs and appearance
+    signatures are kept so objects can still be re-identified.
+    (ByteTrack's own state is cleared by the detection worker.)
+    """
+
+    for obj in objects.values():
+
+        obj["tracker"] = None
+        obj["bbox"] = None
+        obj["status"] = "WAITING"
+
+
+def reset_bytetrack_state():
+    """
+    Clear ByteTrack's memory after a video source change. Called only
+    from the detection worker, the only thread that uses the model.
+    """
+
+    predictor = getattr(yolo_model, "predictor", None)
+    trackers = getattr(predictor, "trackers", None)
+
+    if trackers:
+
+        for tracker in trackers:
+
+            try:
+                tracker.reset()
+            except Exception:
+                pass
+
+
+# ============================================================
+# DRAW YOLO + CSRT BOXES
+# ============================================================
+
+def draw_tracking_boxes(frame, objects):
+
+    for object_id, obj in objects.items():
+
+        if obj["bbox"] is None:
+            continue
+
+        if obj["status"] == "WAITING":
+            continue
+
+        x1, y1, x2, y2 = map(int, obj["bbox"])
+
+        if obj["status"] == "YOLO":
+
+            color = (0, 255, 0)
+            label_type = "YOLOE"
+
+        else:
+
+            color = (0, 165, 255)
+            label_type = "CSRT"
+
+        class_name = get_class_name(obj["class_id"])
+
+        yolo_id = obj["yolo_id"]
+
+        label = (
+            f"{class_name} | "
+            f"ID:{object_id} | "
+            f"YOLO:{yolo_id if yolo_id is not None else '--'} | "
+            f"{label_type}"
+        )
+
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+
+        cv2.putText(
+            frame,
+            label,
+            (x1, max(y1 - 10, 20)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            color,
+            2
+        )
+
+    return frame
+
+
+# ============================================================
+# BACKGROUND DETECTION WORKER
+# ============================================================
+
+class DetectionWorker:
+    """
+    Runs the heavy work in its own thread, so the video window never
+    waits for it:
+
+        YOLOE + ByteTrack  ->  segmentation masks  ->  DINOv2 embeddings
+        ->  CSRT tracker setup
+
+    Whenever at least DETECTION_INTERVAL NEW frames have arrived since
+    the last detection started, it takes the newest frame, processes it
+    and leaves the result for the display loop (take_result()).
+    The detection, re-identification and matching logic is unchanged.
+    The display loop only applies finished results.
+    """
+
+    def __init__(self, stream):
+
+        self.stream = stream
+        self.lock = threading.Lock()
+        self.result = None
+        self.running = False
+        self.thread = None
+
+        # Set by the display loop when the video source changes, so the
+        # ByteTrack state is cleared (only this thread touches YOLOE)
+        self.reset_requested = threading.Event()
+
+    def start(self):
+
+        self.running = True
+
+        self.thread = threading.Thread(
+            target=self._run,
+            daemon=True,
+            name="MemoraDetectionWorker"
+        )
+
+        self.thread.start()
+
+        return self
+
+    def stop(self):
+
+        self.running = False
+
+        if self.thread:
+
+            self.thread.join(timeout=5)
+
+    def request_reset(self):
+
+        self.reset_requested.set()
+
+        with self.lock:
+
+            self.result = None
+
+    def take_result(self):
+        """Newest finished detection result, or None. Returned once."""
+
+        with self.lock:
+
+            result = self.result
+
+            self.result = None
+
+        return result
+
+    # --------------------------------------------------------
+
+    def _run(self):
+
+        last_id = self.stream.frame_id
+
+        while self.running:
+
+            # Not enough new frames yet
+            if self.stream.frame_id - last_id < DETECTION_INTERVAL:
+
+                time.sleep(0.005)
+
+                continue
+
+            # Shared read-only frame: nothing in the detection cycle
+            # modifies it (crops are copied)
+            frame, frame_id, source = self.stream.peek()
+
+            if frame is None:
+
+                time.sleep(0.01)
+
+                continue
+
+            last_id = frame_id
+
+            if self.reset_requested.is_set():
+
+                self.reset_requested.clear()
+
+                reset_bytetrack_state()
+
+            try:
+
+                result = self._process(frame, frame_id, source)
+
+            except Exception:
+
+                print("\nDetection worker error:")
+
+                traceback.print_exc()
+
+                time.sleep(0.5)
+
+                continue
+
+            with self.lock:
+
+                self.result = result
+
+    def _process(self, frame, frame_id, source):
+        """
+        One full detection cycle on one frame. Does not touch any
+        Memora object, so it can run while the display loop keeps going.
+        """
+
+        if frame.shape[1] != FRAME_WIDTH or frame.shape[0] != FRAME_HEIGHT:
+
+            frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT))
+
+        captured_at = time.time()
+
+        # No classes= filter needed: set_classes() already
+        # limits YOLOE to the target objects.
+        # Read once: the model can be swapped while this cycle runs
+        version = model_version
+        model = yolo_model
+
+        results = [] if model is None else model.track(
+            frame,
+            persist=True,
+            tracker=TRACKER_CONFIG,
+            conf=CONFIDENCE,
+            iou=IOU,
+            imgsz=IMG_SIZE,
+            agnostic_nms=True,
+            verbose=False
+        )
+
+        # -------------------------------------------------
+        # Collect EVERY detection (not just the best
+        # one per class)
+        # -------------------------------------------------
+
+        detections = []
+
+        for result in results:
+
+            boxes = result.boxes
+
+            if boxes is None:
+                continue
+
+            # Segmentation polygons (frame coordinates), aligned with
+            # the boxes. Used to blank the background before the
+            # appearance embedding.
+            polygons = (
+                result.masks.xy
+                if result.masks is not None
+                else None
+            )
+
+            for i in range(len(boxes)):
+
+                box = boxes[i]
+
+                # YOLOE index -> TEXT PROMPT CLASS NAME
+                class_id = result.names[int(box.cls[0].item())]
+
+                confidence = float(box.conf[0].item())
+
+                bbox = box.xyxy[0].cpu().numpy()
+
+                yolo_id = None
+
+                if boxes.id is not None:
+
+                    yolo_id = int(boxes.id[i].item())
+
+                polygon = None
+
+                if (
+                    polygons is not None
+                    and i < len(polygons)
+                    and len(polygons[i]) >= 3
+                ):
+                    polygon = polygons[i]
+
+                detections.append({
+
+                    "class_id": class_id,
+
+                    "bbox": bbox,
+
+                    "polygon": polygon,
+
+                    "confidence": confidence,
+
+                    "yolo_id": yolo_id,
+
+                    # Filled in below
+                    "appearance": None,
+                    "tracker": None
+
+                })
+
+        # -------------------------------------------------
+        # Embed every detection crop in one batch
+        # -------------------------------------------------
+
+        embeddings = embedder.embed(
+            frame,
+            [det["bbox"] for det in detections],
+            [det["polygon"] for det in detections]
+        )
+
+        for det, embedding in zip(detections, embeddings):
+
+            det["appearance"] = embedding
+
+            # CSRT tracker started on the frame YOLO actually saw
+            det["tracker"] = create_csrt_tracker(frame, det["bbox"])
+
+        return {
+            "frame": frame,
+            "frame_id": frame_id,
+            "source": source,
+            "captured_at": captured_at,
+            "model_version": version,
+            "detections": detections
+        }
+
+
+def apply_detection_result(result, objects, next_object_id, frame):
+    """
+    Apply a finished detection result to the Memora objects (runs in
+    the display loop; only cheap work happens here).
+
+    result : dict from DetectionWorker.take_result()
+    frame  : the newest frame, used to bring each new CSRT box up to
+             date (the detection is a little older than this frame)
+
+    Returns the updated next_object_id.
+    """
+
+    detections = result["detections"]
+
+    # The frame YOLO actually detected on (for "last seen" pictures)
+    yolo_snapshot = result["frame"]
+
+    # =================================================
+    # 3. MATCH DETECTIONS TO MEMORA OBJECTS
+    # =================================================
+
+    assignments = match_detections_to_objects(
+        detections,
+        objects
+    )
+
+    matched_object_ids = set()
+
+    for det_index, det in enumerate(detections):
+
+        object_id = assignments[det_index]
+
+        # Brand-new object
+        if object_id is None:
+
+            object_id = next_object_id
+
+            next_object_id += 1
+
+            objects[object_id] = create_object(
+                object_id,
+                det["class_id"]
+            )
+
+            print(
+                f"[NEW] {get_class_name(det['class_id'])} "
+                f"-> Memora ID:{object_id}"
+            )
+
+        obj = objects[object_id]
+
+        matched_object_ids.add(object_id)
+
+        bbox = det["bbox"]
+
+        # If this object had a saved last-seen image,
+        # YOLO has detected it again: delete ONLY its image.
+        if obj.get("last_seen_saved"):
+            delete_last_seen_image(obj)
+
+        # Save a fresh snapshot from THIS YOLO detection.
+        # Do not update this snapshot using CSRT frames.
+        obj["last_yolo_frame"] = yolo_snapshot
+        obj["last_yolo_bbox"] = tuple(map(int, bbox))
+
+        # Replace previous CSRT tracker
+        tracker = det["tracker"]
+
+        obj["tracker"] = tracker
+
+        # Replace estimated coordinates
+        obj["bbox"] = tuple(map(int, bbox))
+
+        # The detection is slightly older than the frame on screen:
+        # move the new tracker to the current frame so the box doesn't
+        # jump backwards.
+        if tracker is not None:
+
+            success, moved = tracker.update(frame)
+
+            if success:
+
+                x, y, w, h = map(int, moved)
+
+                obj["bbox"] = (x, y, x + w, y + h)
+
+        obj["status"] = "YOLO"
+
+        obj["missed"] = 0
+
+        assign_yolo_id(objects, obj, det["yolo_id"])
+
+        obj["last_detected_at"] = result["captured_at"]
+
+        obj["last_source"] = result["source"]
+
+        update_appearance(obj, det["appearance"])
+
+        push_recent_appearance(obj, det["appearance"])
+
+    # =================================================
+    # 4. HANDLE OBJECTS NOT DETECTED THIS CYCLE
+    # =================================================
+
+    for object_id, obj in objects.items():
+
+        if object_id in matched_object_ids:
+            continue
+
+        obj["missed"] += 1
+
+        if obj["missed"] > MAX_CSRT_ESTIMATIONS:
+
+            # This object has been absent for more than
+            # MAX_CSRT_ESTIMATIONS detection cycles.
+            # Save its last actual YOLO-detected frame once.
+            save_last_seen_image(obj)
+
+            obj["tracker"] = None
+
+            obj["bbox"] = None
+
+            obj["status"] = "WAITING"
+
+    return next_object_id
+
+
+# ============================================================
+# CSRT TRACKING THREAD
+# ============================================================
+
+class TrackingWorker:
+    """
+    Owns the Memora objects. On every new live frame it:
+
+      1. moves every CSRT tracker to the object's new position
+      2. applies a finished YOLOE detection, if one is available
+      3. publishes the state for queries (submit_query) and the list of
+         boxes for the window
+
+    The window itself only plays the stream and draws self.boxes, so it
+    never waits for CSRT or for detection.
+    """
+
+    def __init__(self, stream, detector):
+
+        self.stream = stream
+        self.detector = detector
+
+        self.objects = {}
+        self.next_object_id = 1
+
+        # What the window draws: [(x1, y1, x2, y2, label, color), ...]
+        # (replaced as a whole, so the window can read it without a lock)
+        self.boxes = []
+
+        self.last_source = None
+
+        self.model_version = None
+
+        self.running = False
+        self.thread = None
+
+    def start(self):
+
+        self.running = True
+
+        self.thread = threading.Thread(
+            target=self._run,
+            daemon=True,
+            name="MemoraTracker"
+        )
+
+        self.thread.start()
+
+        return self
+
+    def stop(self):
+
+        self.running = False
+
+        if self.thread:
+
+            self.thread.join(timeout=5)
+
+    # --------------------------------------------------------
+
+    def _run(self):
+
+        last_id = None
+
+        while self.running:
+
+            # Wait for a NEW frame
+            if self.stream.frame_id == last_id:
+
+                time.sleep(0.002)
+
+                continue
+
+            # Read-only view of the newest frame (no copy)
+            frame, frame_id, source = self.stream.peek()
+
+            if frame is None:
+
+                time.sleep(0.01)
+
+                continue
+
+            last_id = frame_id
+
+            try:
+
+                self._step(frame, source)
+
+            except Exception:
+
+                print("\nTracking thread error:")
+
+                traceback.print_exc()
+
+                time.sleep(0.2)
+
+    def _step(self, frame, source):
+
+        objects = self.objects
+
+        # ---------- video source switch (RTSP <-> webcam) ----------
+        if source != self.last_source:
+
+            if self.last_source is not None:
+
+                print(
+                    f"[SOURCE] {self.last_source} -> {source}. "
+                    "Resetting active trackers."
+                )
+
+                reset_tracking_for_new_source(objects)
+
+                self.detector.request_reset()
+
+            self.last_source = source
+
+        # =================================================
+        # 1. CSRT: FOLLOW EVERY OBJECT ON THE LIVE FRAME
+        # =================================================
+
+        for obj in objects.values():
+
+            if obj["tracker"] is None:
+                continue
+
+            success, bbox = obj["tracker"].update(frame)
+
+            if success:
+
+                x, y, w, h = map(int, bbox)
+
+                obj["bbox"] = (x, y, x + w, y + h)
+
+                obj["status"] = "CSRT"
+
+            else:
+
+                obj["tracker"] = None
+
+                obj["bbox"] = None
+
+                obj["status"] = "WAITING"
+
+        # =================================================
+        # 2. APPLY A FINISHED DETECTION (if there is one)
+        # =================================================
+
+        result = self.detector.take_result()
+
+        if result is not None:
+
+            # A result computed on the previous video source is
+            # not valid for this one
+            if result["source"] == source:
+
+                # A new model restarts ByteTrack IDs, so forget the old ones
+                if result["model_version"] != self.model_version:
+
+                    for obj in objects.values():
+                        obj["yolo_id"] = None
+
+                    self.model_version = result["model_version"]
+
+                self.next_object_id = apply_detection_result(
+                    result,
+                    objects,
+                    self.next_object_id,
+                    frame
+                )
+
+        # =================================================
+        # 3. PUBLISH
+        # =================================================
+
+        # Clean (un-annotated) snapshot for submit_query()
+        publish_state(objects, frame, source)
+
+        self.boxes = self._build_boxes()
+
+    def _build_boxes(self):
+
+        boxes = []
+
+        for object_id, obj in self.objects.items():
+
+            if obj["bbox"] is None:
+                continue
+
+            if obj["status"] == "WAITING":
+                continue
+
+            x1, y1, x2, y2 = map(int, obj["bbox"])
+
+            if obj["status"] == "YOLO":
+
+                color = (0, 255, 0)
+                label_type = "YOLOE"
+
+            else:
+
+                color = (0, 165, 255)
+                label_type = "CSRT"
+
+            yolo_id = obj["yolo_id"]
+
+            label = (
+                f"{get_class_name(obj['class_id'])} | "
+                f"ID:{object_id} | "
+                f"YOLO:{yolo_id if yolo_id is not None else '--'} | "
+                f"{label_type}"
+            )
+
+            boxes.append((x1, y1, x2, y2, label, color))
+
+        return boxes
+
+
+def draw_boxes_on_display(display_frame, boxes):
+    """
+    Draw the tracker's boxes (given in FRAME_WIDTH x FRAME_HEIGHT
+    coordinates) on the smaller window frame.
+    """
+
+    scale_x = display_frame.shape[1] / float(FRAME_WIDTH)
+    scale_y = display_frame.shape[0] / float(FRAME_HEIGHT)
+
+    for x1, y1, x2, y2, label, color in boxes:
+
+        top_left = (int(x1 * scale_x), int(y1 * scale_y))
+        bottom_right = (int(x2 * scale_x), int(y2 * scale_y))
+
+        cv2.rectangle(display_frame, top_left, bottom_right, color, 2)
+
+        cv2.putText(
+            display_frame,
+            label,
+            (top_left[0], max(top_left[1] - 8, 16)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            color,
+            2
+        )
+
+
+# ============================================================
+# CCTV + YOLOE SERVICE
+# ============================================================
+
+def detector_loop():
+    """
+    Runs the window. It only PLAYS the stream and draws the latest boxes:
+
+        reader thread     -> newest frame from RTSP / webcam
+        detection thread  -> YOLOE + DINOv2 (slow, results when ready)
+        tracking thread   -> CSRT follows the objects on every live frame
+        this loop         -> shows the live frame + the tracker's boxes
+
+    Nothing here waits for detection or tracking.
+    """
+
+    global yolo_model
+    global embedder
+    global service_started
+    global service_starting
+    global stream
+
+    detector = None
+    tracker = None
+    stop_watching = threading.Event()
+
+    try:
+
+        # Leave CPU cores free so the video window stays smooth while
+        # the models run in the background
+        if TORCH_THREADS:
+            torch.set_num_threads(TORCH_THREADS)
+
+        # Fail fast if CSRT isn't installed
+        ensure_csrt_available()
+
+        print("\nLoading appearance model...")
+
+        embedder = AppearanceEmbedder()
+
+        # Load the registered names before detection starts, then keep
+        # checking for new ones
+        refresh_target_classes()
+
+        threading.Thread(
+            target=watch_registered_names,
+            args=(stop_watching,),
+            daemon=True,
+            name="MemoraClassWatcher"
+        ).start()
+
+        # ====================================================
+        # START CCTV
+        # ====================================================
+
+        print("\nConnecting to CCTV...")
+
+        stream = VideoSourceReader(RTSP_URL, WEBCAM_INDEX).start()
+
+        # Wait until the first frame arrives
+
+        while True:
+
+            frame = stream.read()
+
+            if frame is not None:
+                break
+
+            time.sleep(0.1)
+
+        print(f"Memora video source connected: {stream.source}")
+
+        service_started = True
+        service_starting = False
+
+        print("\n====================================")
+        print("MEMORA OBJECT DETECTION SYSTEM")
+        print("====================================")
+        print("YOLOE + ByteTrack + CSRT + DINOv2 Re-ID")
+        print("------------------------------------")
+        print("CCTV display is running.")
+        print("Press Q in the CCTV window to stop.")
+        print("====================================")
+
+        # ====================================================
+        # CREATE DISPLAY WINDOW
+        # ====================================================
+
+        cv2.namedWindow("MEMORA CCTV", cv2.WINDOW_NORMAL)
+
+        # ====================================================
+        # START THE BACKGROUND THREADS
+        # ====================================================
+
+        detector = DetectionWorker(stream).start()
+
+        tracker = TrackingWorker(stream, detector).start()
+
+        # ====================================================
+        # DISPLAY LOOP: play the stream, never wait
+        # ====================================================
+
+        last_shown_id = None
+
+        while True:
+
+            # No new frame yet: keep the window responsive and wait
+            if stream.frame_id == last_shown_id:
+
+                if cv2.waitKey(2) & 0xFF == ord("q"):
+
+                    print("\nStopping Memora detection service...")
+
+                    break
+
+                continue
+
+            # Read-only view of the newest frame (no copy). Drawing
+            # happens on the resized copy below, never on this frame.
+            frame, frame_id, source = stream.peek()
+
+            if frame is None:
+
+                time.sleep(0.01)
+
+                continue
+
+            last_shown_id = frame_id
+
+            display_frame = cv2.resize(
+                frame,
+                (DISPLAY_WIDTH, DISPLAY_HEIGHT)
+            )
+
+            # The tracker's newest boxes (YOLOE / CSRT)
+            draw_boxes_on_display(display_frame, tracker.boxes)
+
+            cv2.putText(
+                display_frame,
+                f"MEMORA CCTV [{source}]",
+                (20, 35),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 255, 255),
+                2
+            )
+
+            cv2.imshow("MEMORA CCTV", display_frame)
+
+            key = cv2.waitKey(1) & 0xFF
+
+            if key == ord("q"):
+
+                print("\nStopping Memora detection service...")
+
+                break
+
+    except Exception as e:
+
+        print("\nDetector service error:", e)
+
+        raise
+
+    finally:
+
+        stop_watching.set()
+
+        service_started = False
+        service_starting = False
+
+        if tracker is not None:
+
+            tracker.stop()
+
+        if detector is not None:
+
+            detector.stop()
+
+        clear_state()
+
+        if stream is not None:
+
+            stream.stop()
+
+            stream = None
+
+        cv2.destroyAllWindows()
+
+        print("\nMemora detection service stopped.")
+
+
+# ============================================================
+# QUERY INTERFACE
+# ============================================================
+
+STATUS_LIVE_CCTV = "live in cctv"
+STATUS_LIVE_CAMERA = "live in camera"
+STATUS_LAST_SEEN = "last_seen"
+STATUS_NOT_FOUND = "not_found"
+STATUS_UNKNOWN_OBJECT = "unknown_object"
+STATUS_NOT_RUNNING = "service_not_running"
+STATUS_NOT_REGISTERED = "not_registered"
+STATUS_NOT_TRACKABLE = "not_trackable"
+STATUS_REFERENCE_UNAVAILABLE = "reference_unavailable"
+
+LIVE_STATUS_BY_SOURCE = {
+    "RTSP": STATUS_LIVE_CCTV,
+    "WEBCAM": STATUS_LIVE_CAMERA
+}
+
+def publish_state(objects, frame, source):
+    """
+    Called by the detector loop once per frame. Stores a clean copy
+    of the frame and light copies of the objects so submit_query()
+    can read them safely from another thread.
+    """
+
+    snapshot_objects = [
+        {
+            "object_id": obj["object_id"],
+            "class_id": obj["class_id"],
+            "status": obj["status"],
+            "bbox": obj["bbox"],
+            "last_yolo_frame": obj["last_yolo_frame"],
+            "last_yolo_bbox": obj["last_yolo_bbox"],
+            "last_detected_at": obj["last_detected_at"],
+            "last_source": obj["last_source"],
+            "appearance": list(obj["appearance"]),
+            "recent_appearance": list(obj["recent_appearance"])
+        }
+        for obj in objects.values()
+    ]
+
+    with state_lock:
+
+        # Shared read-only frame: queries copy it before drawing
+        shared_state["frame"] = frame
+        shared_state["source"] = source
+        shared_state["objects"] = snapshot_objects
+
+
+def clear_state():
+
+    with state_lock:
+
+        shared_state["frame"] = None
+        shared_state["source"] = None
+        shared_state["objects"] = []
+
+
+def find_target_class(query):
+
+    if yolo_model is None or not query:
+        return None
+
+    text = query.lower()
+
+    best = None
+
+    for class_name in TARGET_CLASSES:
+
+        match = re.search(
+            rf"\b{re.escape(class_name)}(?:s|es)?\b",
+            text
+        )
+
+        if match is None:
+            continue
+
+        candidate = (
+            match.start(),
+            -len(class_name),
+            class_name
+        )
+
+        if best is None or candidate < best:
+            best = candidate
+
+    if best is None:
+        return None
+
+    return best[2]
+
+def render_live_image(frame, live_objects, source):
+    """
+    Draw every currently visible object of the queried class on a
+    copy of the latest clean frame.
+    """
+
+    output = frame.copy()
+
+    for obj in live_objects:
+
+        x1, y1, x2, y2 = map(int, obj["bbox"])
+
+        class_name = get_class_name(obj["class_id"])
+
+        cv2.rectangle(output, (x1, y1), (x2, y2), (0, 255, 0), 2)
+
+        cv2.putText(
+            output,
+            f"{class_name} | ID:{obj['object_id']} | LIVE",
+            (x1, max(y1 - 10, 20)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 0),
+            2
+        )
+
+    banner = (
+        "LIVE - CCTV" if source == "RTSP" else "LIVE - CAMERA"
+    )
+
+    cv2.putText(
+        output,
+        banner,
+        (20, 35),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.9,
+        (0, 255, 255),
+        2
+    )
+
+    return output
+
+
+# Words ignored when matching a registered name against a query
+NAME_STOPWORDS = {"my", "the", "a", "an", "our", "your"}
+
+
+def _normalise_word(word):
+    if len(word) > 3 and word.endswith("s"):
+        return word[:-1]
+    return word
+
+
+def _words(text):
+    return [
+        _normalise_word(word)
+        for word in re.findall(r"[a-z0-9]+", text.lower())
+    ]
+
+
+def name_matches_query(name, query):
+    """
+    True if every meaningful word of a registered name appears in
+    the query ("red cup" matches "where is my red cup?").
+    """
+
+    name_words = [
+        word for word in _words(name)
+        if word not in NAME_STOPWORDS
+    ]
+
+    if not name_words:
+        return False
+
+    query_words = set(_words(query))
+
+    return all(word in query_words for word in name_words)
+
+
+def set_last_seen_callback(callback):
+    """
+    Register a function that is called with an event dict each time
+    an object is saved as "last seen":
+        {"class_id", "object_id", "image", "gallery", "recent",
+         "seen_at" (epoch seconds), "source" ("RTSP"/"WEBCAM"/None)}
+    """
+
+    global last_seen_callback
+
+    last_seen_callback = callback
+
+
+def notify_last_seen(obj, image):
+    """
+    Hand a last-seen event to the registered callback without
+    blocking the detector loop.
+    """
+
+    callback = last_seen_callback
+
+    if callback is None:
+        return
+
+    event = {
+        "class_id": obj["class_id"],
+        "object_id": obj["object_id"],
+        "image": image,
+        "gallery": list(obj["appearance"]),
+        "recent": list(obj["recent_appearance"]),
+        "seen_at": obj["last_detected_at"] or time.time(),
+        "source": obj["last_source"]
+    }
+
+    def run():
+
+        try:
+            callback(event)
+        except Exception as e:
+            print(f"[LAST SEEN] Callback error: {e}")
+
+    threading.Thread(
+        target=run,
+        daemon=True,
+        name="MemoraLastSeenCallback"
+    ).start()
+
+
+reference_classes = None
+
+
+def detect_reference_object(image, class_id):
+    """
+    Find the registered object in a photo with YOLOE. Of all detections
+    of the object's class the best one is the
+    confident AND large one: the photo's main subject.
+
+    Returns {"bbox", "polygon", "confidence", "class_id"} or None.
+    """
+
+    global reference_detector, reference_classes
+
+    names = [class_id]
+
+    # Independent of the live classes, so a brand-new name works at once
+    with reference_lock:
+
+        if reference_detector is None or reference_classes != names:
+            reference_detector = load_yoloe(names)
+            reference_classes = names
+
+        results = reference_detector.predict(
+            image,
+            conf=REFERENCE_CONFIDENCE,
+            verbose=False
+        )
+
+    height, width = image.shape[:2]
+
+    best = None
+
+    best_score = 0.0
+
+    for result in results:
+
+        boxes = result.boxes
+
+        if boxes is None:
+            continue
+
+        polygons = (
+            result.masks.xy
+            if result.masks is not None
+            else None
+        )
+
+        for i in range(len(boxes)):
+
+            confidence = float(boxes.conf[i].item())
+
+            bbox = tuple(
+                float(value)
+                for value in boxes.xyxy[i].cpu().numpy()
+            )
+
+            area = (
+                max(0.0, bbox[2] - bbox[0])
+                * max(0.0, bbox[3] - bbox[1])
+                / float(width * height)
+            )
+
+            score = confidence * (area ** 0.5)
+
+            if score <= best_score:
+                continue
+
+            polygon = None
+
+            if (
+                polygons is not None
+                and i < len(polygons)
+                and len(polygons[i]) >= 3
+            ):
+                polygon = polygons[i]
+
+            best_score = score
+
+            best = {
+                "bbox": bbox,
+                "polygon": polygon,
+                "confidence": confidence,
+                "class_id": result.names[int(boxes.cls[i].item())]
+            }
+
+    return best
+
+
+def crop_registered_photo(image, name):
+    """
+    Cut the registered object out of its photo with YOLOE, so only the
+    object (not the table, the wall or other things) is compared later.
+
+    Returns {"status", "image", "bbox", "class_id"}. status is one of:
+      "ok"                the crop is in "image"
+      "service_not_ready" the detector hasn't finished loading yet
+      "unknown_class"     the name is empty
+      "not_found"         YOLOE couldn't find the object in the photo
+    """
+
+    def failed(status):
+        return {"status": status, "image": None, "bbox": None, "class_id": None}
+
+    if embedder is None or image is None:
+        return failed("service_not_ready")
+
+    class_id = normalise_name(name)
+
+    if not class_id:
+        return failed("unknown_class")
+
+    detection = detect_reference_object(image, class_id)
+
+    if detection is None:
+        return failed("not_found")
+
+    height, width = image.shape[:2]
+
+    x1, y1, x2, y2 = detection["bbox"]
+
+    pad_x = (x2 - x1) * REFERENCE_CROP_PADDING
+    pad_y = (y2 - y1) * REFERENCE_CROP_PADDING
+
+    x1 = int(max(0, x1 - pad_x))
+    y1 = int(max(0, y1 - pad_y))
+    x2 = int(min(width, x2 + pad_x))
+    y2 = int(min(height, y2 + pad_y))
+
+    if x2 - x1 < MIN_CROP_SIZE or y2 - y1 < MIN_CROP_SIZE:
+        return failed("not_found")
+
+    return {
+        "status": "ok",
+        "image": image[y1:y2, x1:x2].copy(),
+        "bbox": (x1, y1, x2, y2),
+        "class_id": detection["class_id"]
+    }
+
+
+def compute_reference_embedding(image, name, already_cropped=False):
+    """
+    Embed a user's registered photo. YOLOE finds the object (and its
+    mask) so only the object itself is compared, the same as the CCTV
+    crops.
+
+    already_cropped=True: the image is already the object cut out of the
+    photo (see crop_registered_photo). If YOLOE doesn't find the object
+    again in it, the whole crop is used.
+    already_cropped=False: a full photo. If the object isn't found in it,
+    None is returned. The whole photo (table, wall, other things) is NOT
+    used: its background would make any object of that class look similar.
+
+    The image is also embedded as small, blurry copies (like a tiny
+    CCTV crop) and the vectors are averaged, so a sharp phone photo
+    still matches a small CCTV view.
+
+    Returns None if the service isn't ready, the image is missing,
+    the registered name is empty, or the object
+    can't be found in the photo.
+    """
+
+    if embedder is None or image is None:
+        return None
+
+    class_id = normalise_name(name)
+
+    if not class_id:
+        return None
+
+    height, width = image.shape[:2]
+
+    detection = detect_reference_object(image, class_id)
+
+    if detection is not None:
+
+        bbox = detection["bbox"]
+
+        polygon = detection["polygon"]
+
+    elif already_cropped:
+
+        bbox = (0, 0, width, height)
+
+        polygon = None
+
+    else:
+
+        return None
+
+    # Sharp original + degraded copies that mimic small CCTV crops
+    x1, y1, x2, y2 = bbox
+
+    longest_side = max(x2 - x1, y2 - y1, 1)
+
+    variants = [image]
+
+    for target_size in REFERENCE_SIM_SIZES:
+
+        scale = target_size / longest_side
+
+        if scale >= 1:
+            continue
+
+        small = cv2.resize(
+            image,
+            None,
+            fx=scale,
+            fy=scale,
+            interpolation=cv2.INTER_AREA
+        )
+
+        variants.append(
+            cv2.resize(
+                small,
+                (width, height),
+                interpolation=cv2.INTER_LINEAR
+            )
+        )
+
+    vectors = []
+
+    for variant in variants:
+
+        vector = embedder.embed(variant, [bbox], [polygon])[0]
+
+        if vector is not None:
+            vectors.append(vector)
+
+    if not vectors:
+        return None
+
+    mean_vector = np.mean(vectors, axis=0)
+
+    norm = np.linalg.norm(mean_vector)
+
+    if norm <= 0:
+        return None
+
+    return (mean_vector / norm).astype(np.float32)
+
+
+def _result(status, image=None, **extra):
+
+    result = {
+        "image": image,
+        "status": status,
+        "registered_object_id": None,
+        "name": None,
+        "similarity": None,
+        "seen_at": None,
+        "other_objects_seen": False
+    }
+
+    result.update(extra)
+
+    return result
+
+
+def _to_local_datetime(timestamp):
+
+    if not timestamp:
+        return None
+
+    return datetime.fromtimestamp(timestamp).astimezone()
+
+
+def _select_candidates(query, references):
+    """
+    Which of the user's registered objects is the query about?
+    A full name match wins over a class match.
+    """
+
+    query_class = find_target_class(query)
+
+    by_name = []
+    by_class = []
+
+    for reference in references:
+
+        entry = dict(reference)
+
+        entry["class_id"] = normalise_name(reference["name"]) or None
+
+        if name_matches_query(reference["name"], query):
+            by_name.append(entry)
+
+        elif query_class is not None and entry["class_id"] == query_class:
+            by_class.append(entry)
+
+    return by_name or by_class
+
+
+def _search_by_class(query, frame, source, objects):
+    """
+    Class-only search (no registered photos): used when
+    submit_query() is called without references.
+    """
+
+    class_id = find_target_class(query)
+
+    if class_id is None:
+        return _result(STATUS_UNKNOWN_OBJECT)
+
+    matching = [
+        obj for obj in objects
+        if obj["class_id"] == class_id
+    ]
+
+    live_objects = [
+        obj for obj in matching
+        if obj["status"] in ("YOLO", "CSRT")
+        and obj["bbox"] is not None
+    ]
+
+    if live_objects:
+
+        return _result(
+            LIVE_STATUS_BY_SOURCE.get(source, STATUS_LIVE_CAMERA),
+            render_live_image(frame, live_objects, source)
+        )
+
+    seen_objects = [
+        obj for obj in matching
+        if obj["last_yolo_frame"] is not None
+        and obj["last_yolo_bbox"] is not None
+    ]
+
+    if seen_objects:
+
+        latest = max(
+            seen_objects,
+            key=lambda obj: obj["last_detected_at"] or 0
+        )
+
+        return _result(
+            STATUS_LAST_SEEN,
+            render_last_seen_frame(latest),
+            seen_at=_to_local_datetime(latest["last_detected_at"])
+        )
+
+    return _result(STATUS_NOT_FOUND)
+
+
+def search_object(query, references=None):
+    """
+    Full search. Returns a dict:
+        image                 BGR numpy array or None
+        status                see submit_query()
+        registered_object_id  id of the matched registered object
+        name                  its name
+        similarity            appearance similarity (0..1)
+        seen_at               datetime for "last_seen" results
+        other_objects_seen    True if objects of that class were seen
+                              but none looked like the registered one
+
+    references: the user's registered objects, each a dict:
+        {"id", "name",
+         "embedding" (None, one vector, or a 2-D array of several views),
+         "last_seen": {"image_path", "seen_at"} (or None)}
+    When given, an object only counts if it looks like the
+    registered photo. When None, only the class is checked.
+
+    Registered embeddings made by an older version of the appearance
+    model have a different length: check them with
+    is_current_embedding() and recompute with
+    compute_reference_embedding() (older ones never match).
+    """
+
+    with state_lock:
+
+        frame = shared_state["frame"]
+        source = shared_state["source"]
+        objects = list(shared_state["objects"])
+
+    if frame is None or embedder is None:
+        return _result(STATUS_NOT_RUNNING)
+
+    if references is None:
+        return _search_by_class(query, frame, source, objects)
+
+    # ---------- 1. Is the object registered? ----------
+    candidates = _select_candidates(query, references)
+
+    if not candidates:
+        return _result(STATUS_NOT_REGISTERED)
+
+    trackable = [
+        c for c in candidates
+        if c["class_id"] is not None
+    ]
+
+    if not trackable:
+        return _result(
+            STATUS_NOT_TRACKABLE,
+            name=candidates[0]["name"],
+            registered_object_id=candidates[0]["id"]
+        )
+
+    usable = [
+        c for c in trackable
+        if c.get("embedding") is not None
+    ]
+
+    if not usable:
+        return _result(
+            STATUS_REFERENCE_UNAVAILABLE,
+            name=trackable[0]["name"],
+            registered_object_id=trackable[0]["id"]
+        )
+
+    # ---------- 2. Compare every tracked object of that class ----------
+    live_matches = []
+    seen_matches = []
+    other_seen = False
+
+    # Every registered object of the user (not only the one asked about),
+    # so a tracked object is credited to the registered object it looks
+    # MOST like.
+    registered_pool = []
+
+    for reference in references:
+
+        pool_class = normalise_name(reference["name"])
+
+        if pool_class and reference.get("embedding") is not None:
+
+            registered_pool.append((
+                reference["id"],
+                pool_class,
+                reference["embedding"]
+            ))
+
+    for candidate in usable:
+
+        for obj in objects:
+
+            if obj["class_id"] != candidate["class_id"]:
+                continue
+
+            is_live = (
+                obj["status"] in ("YOLO", "CSRT")
+                and obj["bbox"] is not None
+            )
+
+            has_image = (
+                obj["last_yolo_frame"] is not None
+                and obj["last_yolo_bbox"] is not None
+            )
+
+            if is_live or has_image:
+                other_seen = True
+
+            # What the object looks like NOW (or just before it was
+            # lost), not everything it has ever looked like
+            current_views = (
+                obj.get("recent_appearance") or obj["appearance"]
+            )
+
+            similarity = appearance_similarity(
+                candidate["embedding"],
+                current_views
+            )
+
+            if DEBUG_REID:
+                total, dino_part, colour_part = similarity_parts(
+                    candidate["embedding"],
+                    current_views
+                )
+                print(
+                    f"[REGISTERED DEBUG] '{candidate['name']}' vs "
+                    f"object ID:{obj['object_id']} "
+                    f"({'live' if is_live else 'not live'}): "
+                    f"similarity={similarity:.2f} "
+                    f"(dino={dino_part:.2f}, colour={colour_part:.2f})"
+                )
+
+            if similarity < REGISTERED_MATCH_THRESHOLD:
+                continue
+
+            # Does ANOTHER registered object of this class match this
+            # tracked object clearly better? Then it is that one.
+            rival_similarity = max(
+                (
+                    appearance_similarity(
+                        rival_embedding,
+                        current_views
+                    )
+                    for rival_id, rival_class, rival_embedding
+                    in registered_pool
+                    if rival_id != candidate["id"]
+                    and rival_class == candidate["class_id"]
+                ),
+                default=0.0
+            )
+
+            if rival_similarity > similarity + REGISTERED_MARGIN:
+
+                if DEBUG_REID:
+                    print(
+                        f"[REGISTERED DEBUG] object "
+                        f"ID:{obj['object_id']} looks more like "
+                        f"another registered object "
+                        f"({rival_similarity:.2f} vs {similarity:.2f}); "
+                        f"not '{candidate['name']}'."
+                    )
+
+                continue
+
+            if is_live:
+                live_matches.append((similarity, obj, candidate))
+
+            elif has_image:
+                seen_matches.append((similarity, obj, candidate))
+
+    # ---------- 3. Same object visible right now? ----------
+    if live_matches:
+
+        best_similarity, _, best_candidate = max(
+            live_matches,
+            key=lambda match: match[0]
+        )
+
+        matched_objects = list({
+            match[1]["object_id"]: match[1]
+            for match in live_matches
+        }.values())
+
+        return _result(
+            LIVE_STATUS_BY_SOURCE.get(source, STATUS_LIVE_CAMERA),
+            render_live_image(frame, matched_objects, source),
+            registered_object_id=best_candidate["id"],
+            name=best_candidate["name"],
+            similarity=best_similarity
+        )
+
+    # ---------- 4. Same object among the last-seen images? ----------
+    if seen_matches:
+
+        similarity, obj, candidate = max(
+            seen_matches,
+            key=lambda match: match[1]["last_detected_at"] or 0
+        )
+
+        return _result(
+            STATUS_LAST_SEEN,
+            render_last_seen_frame(obj),
+            registered_object_id=candidate["id"],
+            name=candidate["name"],
+            similarity=similarity,
+            seen_at=_to_local_datetime(obj["last_detected_at"])
+        )
+
+    # ---------- 5. Saved last-seen records (e.g. before a restart) ----------
+    stored = []
+
+    for candidate in trackable:
+
+        record = candidate.get("last_seen")
+
+        if record:
+            stored.append((record["seen_at"].timestamp(), candidate, record))
+
+    for _, candidate, record in sorted(
+        stored,
+        key=lambda item: item[0],
+        reverse=True
+    ):
+
+        image = cv2.imread(record["image_path"])
+
+        if image is None:
+            continue
+
+        return _result(
+            STATUS_LAST_SEEN,
+            image,
+            registered_object_id=candidate["id"],
+            name=candidate["name"],
+            seen_at=record["seen_at"]
+        )
+
+    # ---------- 6. Never seen, or only seen as a different object ----------
+    return _result(
+        STATUS_NOT_FOUND,
+        name=usable[0]["name"],
+        registered_object_id=usable[0]["id"],
+        other_objects_seen=other_seen
+    )
+
+
+def submit_query(query, references=None):
+    """
+    Answer a question like "where is my cup?".
+
+    With references (the user's registered objects):
+      0. Is the object registered? If not -> "not_registered".
+      1. Is the SAME object (matching the registered photo) visible
+         right now? -> live image + "live in cctv" / "live in camera".
+      2. Otherwise compare the last-seen image of every tracked object
+         of that class with the registered photo -> "last_seen".
+      3. Otherwise -> "not_found" (never seen, or only seen as a
+         different object of the same class).
+
+    Without references, only the class is checked.
+
+    Returns (image, status). status is one of:
+      "live in cctv", "live in camera", "last_seen", "not_found",
+      "not_registered", "not_trackable", "reference_unavailable",
+      "unknown_object", "service_not_running"
+
+    Use search_object() for extra details (name, last-seen time, ...).
+    """
+
+    result = search_object(query, references)
+
+    return result["image"], result["status"]
+
+
+def image_to_jpeg_bytes(image):
+    """
+    Convenience for web APIs: encode the image returned by
+    submit_query() as JPEG bytes (None if there is no image).
+    """
+
+    if image is None:
+        return None
+
+    ok, buffer = cv2.imencode(".jpg", image)
+
+    if not ok:
+        return None
+
+    return buffer.tobytes()
+
+
+# ============================================================
+# START SERVICE
+# ============================================================
+
+def start_detector():
+
+    global service_starting
+
+    with service_lock:
+
+        if service_started or service_starting:
+            return
+
+        service_starting = True
+
+        thread = threading.Thread(
+            target=detector_loop,
+            daemon=True,
+            name="MemoraDetector"
+        )
+
+        thread.start()
+
+        print("Memora detector thread launched.")
