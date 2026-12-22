@@ -1,0 +1,1214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Home-Based Object Tracking Flowchart</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=DM+Sans:wght@400;500;600&display=swap');
+
+  :root {
+    --bg: #08090d;
+    --node-bg: #13151d;
+    --node-border: #252838;
+    --text: #b8bdd0;
+    --text-bright: #e4e8f4;
+    --text-dim: #4a5068;
+    --text-mid: #7a829e;
+    --red: #ef4444;
+    --blue: #3b82f6;
+    --green: #22c55e;
+    --purple: #a855f7;
+    --amber: #f59e0b;
+    --orange: #fb923c;
+    --cyan: #06b6d4;
+    --pink: #ec4899;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: var(--bg);
+    font-family: 'DM Sans', sans-serif;
+    color: var(--text);
+    overflow-x: hidden;
+    min-height: 100vh;
+  }
+
+  /* ── Header ── */
+  .page-head {
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 72px 30px 0;
+    font-family: 'JetBrains Mono', monospace;
+  }
+  .page-head h1 { font-size: 18px; font-weight: 700; color: var(--text-bright); letter-spacing: .3px; }
+  .page-head p { font-size: 10px; color: var(--text-mid); margin-top: 6px; line-height: 1.6; }
+  .page-head .hint { color: var(--text-dim); }
+
+  .scroller { overflow-x: auto; overflow-y: hidden; }
+
+  .chart-container {
+    position: relative;
+    width: 1240px;
+    height: 1110px;
+    margin: 16px auto 40px;
+    transform: translateX(0);
+    transition: transform 0.5s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  body.panel-open .chart-container { transform: translateX(calc(-25vw + 100px)); }
+
+  svg.edges {
+    position: absolute;
+    top: 0; left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 0;
+    overflow: visible;
+  }
+  .edge-line {
+    fill: none;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    transition: opacity 0.3s, stroke-width 0.3s, stroke 0.3s;
+  }
+  .edge-solid { stroke: #252838; }
+  .edge-data { stroke: #252838; stroke-dasharray: 6 4; }
+
+  /* ── Nodes ── */
+  .node {
+    position: absolute;
+    background: var(--node-bg);
+    border: 1px solid var(--node-border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    cursor: pointer;
+    transition: border-color 0.3s, box-shadow 0.3s, transform 0.2s, opacity 0.3s, outline-color 0.3s;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 4px;
+  }
+  .node:hover { z-index: 10; }
+  .node .icon { font-size: 20px; line-height: 1.1; }
+  .node .label {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-bright);
+    line-height: 1.3;
+  }
+  .node .sub {
+    font-size: 9.5px;
+    color: var(--text-mid);
+    font-family: 'JetBrains Mono', monospace;
+    line-height: 1.4;
+  }
+  .node.entering { opacity: 0; transform: translateY(12px) scale(0.95); }
+
+  .node.glow-red    { border-color: var(--red);    box-shadow: 0 0 20px rgba(239,68,68,0.1); }
+  .node.glow-blue   { border-color: var(--blue);   box-shadow: 0 0 20px rgba(59,130,246,0.1); }
+  .node.glow-green  { border-color: var(--green);  box-shadow: 0 0 20px rgba(34,197,94,0.1); }
+  .node.glow-purple { border-color: var(--purple); box-shadow: 0 0 20px rgba(168,85,247,0.1); }
+  .node.glow-amber  { border-color: var(--amber);  box-shadow: 0 0 20px rgba(245,158,11,0.1); }
+  .node.glow-orange { border-color: var(--orange); box-shadow: 0 0 20px rgba(251,146,60,0.1); }
+  .node.glow-cyan   { border-color: var(--cyan);   box-shadow: 0 0 20px rgba(6,182,212,0.1); }
+  .node.glow-pink   { border-color: var(--pink);   box-shadow: 0 0 20px rgba(236,72,153,0.1); }
+
+  .node.hover-target { transform: scale(1.06); box-shadow: 0 0 32px rgba(0,0,0,0.6); z-index: 12; }
+  .node.pipe-highlight { transform: scale(1.03); }
+  .node.hl-dim { opacity: 0.15; }
+
+  .node.source-highlight {
+    opacity: 1 !important;
+    outline: 2px solid rgba(6, 182, 212, 0.5);
+    outline-offset: 3px;
+    animation: source-pulse 1.5s ease infinite;
+  }
+  @keyframes source-pulse {
+    0%, 100% { outline-color: rgba(6, 182, 212, 0.5); }
+    50% { outline-color: rgba(6, 182, 212, 0.2); }
+  }
+  .node.target-highlight {
+    opacity: 1 !important;
+    outline: 2px solid rgba(245, 158, 11, 0.4);
+    outline-offset: 3px;
+    animation: target-pulse 1.5s ease infinite;
+  }
+  @keyframes target-pulse {
+    0%, 100% { outline-color: rgba(245, 158, 11, 0.4); }
+    50% { outline-color: rgba(245, 158, 11, 0.15); }
+  }
+  .node.selected { outline: 2px solid rgba(228,232,244,0.55); outline-offset: 3px; }
+
+  /* ── Regions ── */
+  .region {
+    position: absolute;
+    border-radius: 14px;
+    border: 1px dashed;
+    z-index: 0;
+    opacity: 0;
+    transition: opacity 0.8s ease;
+  }
+  .region.shown { opacity: 0.5; }
+  .region.shown:hover { opacity: 0.8; }
+  .region .region-label {
+    position: absolute;
+    top: 10px;
+    left: 14px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 1.5px;
+    text-transform: uppercase;
+  }
+  .region.cap  { border-color: rgba(6,182,212,0.25);   background: rgba(6,182,212,0.02); }
+  .region.cap .region-label { color: var(--cyan); }
+  .region.proc { border-color: rgba(34,197,94,0.22);   background: rgba(34,197,94,0.02); }
+  .region.proc .region-label { color: var(--green); }
+  .region.back { border-color: rgba(168,85,247,0.22);  background: rgba(168,85,247,0.02); }
+  .region.back .region-label { color: var(--purple); }
+  .region.mob  { border-color: rgba(251,146,60,0.22);  background: rgba(251,146,60,0.02); }
+  .region.mob .region-label { color: var(--orange); }
+
+  /* ── Bottom-right panel ── */
+  .bottom-panel {
+    position: fixed;
+    bottom: 16px;
+    right: 24px;
+    display: flex;
+    flex-direction: column;
+    z-index: 50;
+    max-width: 300px;
+  }
+  .powered-by {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 10px 14px;
+    background: rgba(19,21,29,0.85);
+    backdrop-filter: blur(8px);
+    border: 1px solid #1e2030;
+    border-radius: 8px 8px 0 0;
+    border-bottom: none;
+    font-family: 'JetBrains Mono', monospace;
+  }
+  .powered-by .powered-label {
+    font-size: 8px;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+    text-transform: uppercase;
+    color: var(--text-dim);
+  }
+  .powered-by .powered-logos { display: flex; flex-wrap: wrap; gap: 5px; }
+  .mono {
+    width: 22px; height: 22px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: -.2px;
+    flex-shrink: 0;
+  }
+  .legend {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9px;
+    color: var(--text-dim);
+    padding: 12px 16px;
+    background: rgba(19,21,29,0.85);
+    backdrop-filter: blur(8px);
+    border: 1px solid #1e2030;
+    border-radius: 0 0 8px 8px;
+  }
+  .legend span { display: flex; align-items: center; gap: 6px; }
+  .legend .swatch { width: 20px; height: 2px; border-radius: 1px; }
+  .legend .swatch.solid { background: #353a52; }
+  .legend .swatch.dashed { background: repeating-linear-gradient(90deg, #353a52 0 6px, transparent 6px 10px); }
+  .legend .source-swatch, .legend .target-swatch { width: 14px; height: 14px; border-radius: 4px; background: transparent; }
+  .legend .source-swatch { border: 2px solid rgba(6,182,212,0.5); }
+  .legend .target-swatch { border: 2px solid rgba(245,158,11,0.4); }
+
+  /* ── Flow mode ── */
+  .node.flow-active {
+    border-color: var(--cyan) !important;
+    box-shadow: 0 0 24px rgba(6,182,212,0.25), 0 0 48px rgba(6,182,212,0.08) !important;
+    transform: scale(1.05);
+    z-index: 12;
+  }
+  .node.flow-visited {
+    border-color: rgba(6,182,212,0.35) !important;
+    box-shadow: 0 0 12px rgba(6,182,212,0.1) !important;
+  }
+  .node.flow-dimmed { opacity: 0.12 !important; }
+  .edge-line.flow-lit { stroke: rgba(6,182,212,0.7) !important; stroke-width: 2.5 !important; opacity: 1 !important; }
+  .edge-line.flow-lit-trail { stroke: rgba(6,182,212,0.3) !important; stroke-width: 2 !important; opacity: 1 !important; }
+  .edge-line.flow-dimmed { opacity: 0.05 !important; }
+
+  .mode-toggle {
+    position: fixed;
+    top: 16px;
+    right: 24px;
+    z-index: 100;
+    display: flex;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+  }
+  .mode-toggle button {
+    padding: 8px 16px;
+    border: 1px solid #252838;
+    background: var(--node-bg);
+    color: var(--text-dim);
+    cursor: pointer;
+    font: inherit;
+    transition: all 0.25s;
+  }
+  .mode-toggle button:first-child { border-radius: 6px 0 0 6px; }
+  .mode-toggle button:last-child { border-radius: 0 6px 6px 0; }
+  .mode-toggle button + button { border-left: none; }
+  .mode-toggle button.active { background: rgba(6,182,212,0.1); border-color: var(--cyan); color: var(--cyan); }
+  .mode-toggle button.active-showcase { background: rgba(236,72,153,0.1); border-color: var(--pink); color: var(--pink); }
+
+  .flow-nav {
+    position: fixed;
+    bottom: 24px;
+    left: 24px;
+    z-index: 100;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-family: 'JetBrains Mono', monospace;
+    opacity: 0;
+    transition: opacity 0.4s;
+    pointer-events: none;
+    max-width: calc(100vw - 48px);
+  }
+  .flow-nav.visible { opacity: 1; pointer-events: auto; }
+  .flow-nav .flow-name {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--cyan);
+    background: rgba(6,182,212,0.06);
+    border: 1px solid rgba(6,182,212,0.2);
+    border-radius: 8px;
+    padding: 8px 20px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    backdrop-filter: blur(8px);
+  }
+  body.mode-showcase .flow-nav .flow-name { color: var(--pink); background: rgba(236,72,153,0.06); border-color: rgba(236,72,153,0.25); }
+  .flow-nav .flow-counter { font-size: 9px; color: var(--text-dim); white-space: nowrap; }
+  .flow-nav .flow-keys { display: flex; gap: 4px; }
+  .flow-nav .key {
+    font-size: 9px;
+    color: var(--text-dim);
+    border: 1px solid #252838;
+    border-radius: 4px;
+    padding: 3px 7px;
+    background: var(--node-bg);
+    line-height: 1;
+    cursor: pointer;
+    user-select: none;
+  }
+  .flow-nav .key:hover { background: #252838; color: #fff; }
+
+  /* ── Showcase ── */
+  .node.showcase-active {
+    border-color: var(--pink) !important;
+    transform: scale(1.08);
+    z-index: 12;
+    animation: showcase-glow 1.5s ease infinite;
+  }
+  @keyframes showcase-glow {
+    0%, 100% { box-shadow: 0 0 30px rgba(236,72,153,0.35), 0 0 60px rgba(236,72,153,0.15); }
+    50% { box-shadow: 0 0 40px rgba(236,72,153,0.5), 0 0 80px rgba(236,72,153,0.25); }
+  }
+  .node.showcase-dimmed { opacity: 0.08 !important; }
+  .edge-line.showcase-dimmed { opacity: 0.03 !important; }
+  .edge-line.showcase-lit { stroke: rgba(236,72,153,0.6) !important; stroke-width: 2.5 !important; opacity: 1 !important; }
+
+  /* ── Active tech badge (top-left) ── */
+  .active-company {
+    position: fixed;
+    top: 16px;
+    left: 24px;
+    z-index: 99;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 18px 8px 10px;
+    border-radius: 10px;
+    border: 1px solid #252838;
+    background: rgba(19,21,29,0.9);
+    backdrop-filter: blur(12px);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-bright);
+    letter-spacing: 0.3px;
+    opacity: 0;
+    transform: translateX(-10px);
+    transition: opacity 0.3s, transform 0.3s;
+    pointer-events: none;
+  }
+  .active-company.visible { opacity: 1; transform: translateX(0); }
+  .active-company .mono { width: 28px; height: 28px; font-size: 10px; border-radius: 6px; }
+
+  .node .corner-logo {
+    position: absolute;
+    top: -16px;
+    left: -16px;
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    border: 1px solid var(--node-border);
+    background: var(--node-bg);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transform: scale(0.6);
+    transition: opacity 0.25s, transform 0.25s;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .node.show-corner .corner-logo { opacity: 1; transform: scale(1); }
+
+  .node .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 2px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 8px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+    line-height: 1.6;
+  }
+  .brand .brand-dot { width: 5px; height: 5px; border-radius: 50%; flex-shrink: 0; background: currentColor; }
+
+  /* ── Detail panel (right half, in place of the video preview) ── */
+  .inspector {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 50vw;
+    z-index: 200;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 48px clamp(24px, 5vw, 72px);
+    background: rgba(8,9,13,0.92);
+    backdrop-filter: blur(12px);
+    border-left: 1px solid rgba(6,182,212,0.2);
+    opacity: 0;
+    transform: translateX(100%);
+    transition: opacity 0.5s cubic-bezier(0.4, 0, 0.2, 1), transform 0.5s cubic-bezier(0.4, 0, 0.2, 1);
+    pointer-events: none;
+    overflow-y: auto;
+  }
+  .inspector.visible { opacity: 1; transform: translateX(0); pointer-events: auto; }
+  body.mode-showcase .inspector { border-left-color: rgba(236,72,153,0.25); }
+  .inspector .card {
+    max-width: 560px;
+    border: 1px solid rgba(6,182,212,0.15);
+    border-radius: 12px;
+    background: rgba(19,21,29,0.7);
+    box-shadow: 0 8px 40px rgba(0,0,0,0.5);
+    padding: 28px 28px 24px;
+  }
+  .inspector .ins-region {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 1.5px;
+    text-transform: uppercase;
+  }
+  .inspector .ins-title {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 12px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--text-bright);
+  }
+  .inspector .ins-title .icon { font-size: 26px; }
+  .inspector .ins-what { margin-top: 14px; font-size: 14px; line-height: 1.6; color: var(--text); }
+  .inspector ul { list-style: none; margin-top: 18px; display: flex; flex-direction: column; gap: 8px; }
+  .inspector li {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    line-height: 1.55;
+    color: var(--text-mid);
+    padding-left: 16px;
+    position: relative;
+  }
+  .inspector li::before { content: '▸'; position: absolute; left: 0; color: var(--cyan); }
+  body.mode-showcase .inspector li::before { color: var(--pink); }
+  .inspector li b { color: var(--text-bright); font-weight: 600; }
+  .inspector .ins-src {
+    margin-top: 20px;
+    padding-top: 14px;
+    border-top: 1px solid #1e2030;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    color: var(--text-dim);
+  }
+  .inspector .ins-src span { color: var(--cyan); }
+  .inspector .ins-close {
+    position: absolute;
+    top: 16px;
+    right: 20px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    color: var(--text-dim);
+    border: 1px solid #252838;
+    border-radius: 4px;
+    padding: 4px 8px;
+    background: var(--node-bg);
+    cursor: pointer;
+  }
+  .inspector .ins-close:hover { color: #fff; background: #252838; }
+  .inspector .ins-label {
+    margin-top: 14px;
+    align-self: flex-start;
+    padding: 6px 16px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--cyan);
+    background: rgba(6,182,212,0.06);
+    border: 1px solid rgba(6,182,212,0.15);
+    border-radius: 6px;
+    letter-spacing: 0.5px;
+  }
+
+  @media (max-width: 900px) {
+    body.panel-open .chart-container { transform: none; }
+    .inspector { width: 100vw; top: auto; height: 62vh; border-left: none; border-top: 1px solid rgba(6,182,212,0.2); transform: translateY(100%); justify-content: flex-start; padding: 48px 16px 24px; }
+    .inspector.visible { transform: translateY(0); }
+    .bottom-panel { display: none; }
+    .page-head { padding: 64px 16px 0; }
+  }
+  @media (max-width: 560px) {
+    .mode-toggle { right: 16px; left: 16px; }
+    .mode-toggle button { flex: 1; padding: 8px 6px; }
+    .active-company { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<div class="mode-toggle">
+  <button id="btn-explore" class="active">EXPLORE</button>
+  <button id="btn-flow">DATA FLOW</button>
+  <button id="btn-showcase">SHOWCASE</button>
+</div>
+
+<div class="active-company" id="activeCompany">
+  <span class="mono" id="activeCompanyMono"></span>
+  <span id="activeCompanyName"></span>
+</div>
+
+<div class="flow-nav" id="flowNav">
+  <div class="flow-keys"><span class="key" id="btn-prev">←</span><span class="key" id="btn-next">→</span></div>
+  <div class="flow-name" id="flowLabel"></div>
+  <div class="flow-counter" id="flowCounter"></div>
+</div>
+
+<header class="page-head">
+  <h1>Home-Based Object Tracking System</h1>
+  <p>YOLO + CSRT + DINOv2 + ByteTrack · Django + SQLite3 · VLM · Senior Cognitive Assistance<br>
+  <span class="hint">Hover a node to trace it · click it for details · keys 1 / 2 / 3 switch modes · ← → step through flows</span></p>
+</header>
+
+<div class="scroller">
+<div class="chart-container" id="chart">
+
+  <!-- ═══ REGIONS ═══ -->
+  <div class="region cap"  style="left:30px; top:10px;  width:1180px; height:140px;"><div class="region-label">① CCTV Camera Layer</div></div>
+  <div class="region proc" style="left:30px; top:180px; width:1180px; height:350px;"><div class="region-label">② Video Processing · Local Server</div></div>
+  <div class="region back" style="left:30px; top:560px; width:1180px; height:220px;"><div class="region-label">③ Django Backend · SQLite3 · VLM Response</div></div>
+  <div class="region mob"  style="left:30px; top:810px; width:1180px; height:250px;"><div class="region-label">④ Mobile Application &amp; Object Registration</div></div>
+
+  <!-- ═══ SVG EDGES ═══ -->
+  <svg class="edges" id="edgeSvg">
+    <defs>
+      <marker id="arrow" viewBox="0 0 10 7" refX="9" refY="3.5" markerWidth="8" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 3.5 L 0 7 z" fill="#353a52"/>
+      </marker>
+      <marker id="arrow-lit" viewBox="0 0 10 7" refX="9" refY="3.5" markerWidth="8" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 3.5 L 0 7 z" fill="#06b6d4"/>
+      </marker>
+    </defs>
+  </svg>
+
+  <!-- ═══ ① CCTV CAMERA LAYER ═══ -->
+  <div class="node glow-cyan" id="cam1" style="left:90px; top:50px; width:260px;">
+    <span class="icon">📷</span>
+    <span class="label">CCTV Camera 1</span>
+    <span class="sub">Living Room · H.264/H.265</span>
+  </div>
+  <div class="node glow-cyan" id="cam2" style="left:490px; top:50px; width:260px;">
+    <span class="icon">📷</span>
+    <span class="label">CCTV Camera 2</span>
+    <span class="sub">Bedroom / Kitchen · H.264/H.265</span>
+  </div>
+  <div class="node glow-cyan" id="camn" style="left:890px; top:50px; width:260px;">
+    <span class="icon">📷</span>
+    <span class="label">CCTV Camera N</span>
+    <span class="sub">Other Areas · H.264/H.265</span>
+  </div>
+
+  <!-- ═══ ② VIDEO PROCESSING ═══ -->
+  <div class="node glow-green" id="rtsp" style="left:50px; top:225px; width:170px;">
+    <span class="icon">📥</span>
+    <span class="label">RTSP Receiver</span>
+    <span class="sub">Ingests streams, extracts frames</span>
+    <span class="brand" data-b="opencv">OpenCV / GStreamer</span>
+  </div>
+  <div class="node glow-green" id="yolo" style="left:260px; top:225px; width:190px;">
+    <span class="icon">🔍</span>
+    <span class="label">YOLO Detection</span>
+    <span class="sub">Candidate objects: keys · remote · wallet · phone · glasses</span>
+    <span class="brand" data-b="ultralytics">YOLOv8 / YOLOv9</span>
+  </div>
+  <div class="node glow-green" id="csrt" style="left:490px; top:225px; width:190px;">
+    <span class="icon">🎯</span>
+    <span class="label">CSRT Tracker</span>
+    <span class="sub">Tracks object movement between detections</span>
+    <span class="brand" data-b="opencv">OpenCV CSRT</span>
+  </div>
+  <div class="node glow-green" id="dino" style="left:720px; top:215px; width:220px;">
+    <span class="icon">🧬</span>
+    <span class="label">DINOv2 Matching</span>
+    <span class="sub">Embeds detected crops, cosine-compares to registered object embeddings · keeps matches only</span>
+    <span class="brand" data-b="meta">dinov2-small / base (ViT)</span>
+  </div>
+  <div class="node glow-green" id="bt" style="left:980px; top:225px; width:220px;">
+    <span class="icon">📡</span>
+    <span class="label">ByteTrack</span>
+    <span class="sub">Cross-frame identity · movement history<br>Last known location + frame</span>
+    <span class="brand" data-b="bytetrack">ByteTrack</span>
+  </div>
+  <div class="node glow-purple" id="ref" style="left:720px; top:410px; width:220px;">
+    <span class="icon">🗂️</span>
+    <span class="label">Registered Object Embeddings</span>
+    <span class="sub">Reference-image DINOv2 vectors<br>loaded from SQLite3</span>
+  </div>
+
+  <!-- ═══ ③ DJANGO BACKEND ═══ -->
+  <div class="node glow-purple" id="db" style="left:90px; top:615px; width:300px;">
+    <span class="icon">🗄️</span>
+    <span class="label">SQLite3 Database</span>
+    <span class="sub">Object · ID · Timestamp · Camera · Bounding Box · Last Seen Frame · Embeddings</span>
+    <span class="brand" data-b="sqlite">file-based, zero-config</span>
+  </div>
+  <div class="node glow-green" id="dj" style="left:470px; top:610px; width:300px;">
+    <span class="icon">🐍</span>
+    <span class="label">Django Backend</span>
+    <span class="sub">Object registration · query endpoint · JSON</span>
+    <span class="brand" data-b="django">Django ORM + Django REST Framework</span>
+  </div>
+  <div class="node glow-amber" id="vlm" style="left:850px; top:615px; width:300px;">
+    <span class="icon">🤖</span>
+    <span class="label">Vision Language Model</span>
+    <span class="sub">Natural-language location answer + last seen frame</span>
+    <span class="brand" data-b="vlm">LLaVA / Qwen-VL / GPT-4V</span>
+  </div>
+
+  <!-- ═══ ④ MOBILE APPLICATION ═══ -->
+  <div class="node glow-cyan" id="stt" style="left:60px; top:875px; width:170px;">
+    <span class="icon">🎤</span>
+    <span class="label">STT</span>
+    <span class="sub">Voice → text</span>
+    <span class="brand" data-b="whisper">Whisper / Google STT</span>
+  </div>
+  <div class="node glow-cyan" id="app" style="left:300px; top:865px; width:340px;">
+    <span class="icon">📱</span>
+    <span class="label">Mobile Application</span>
+    <span class="sub">Voice &amp; text queries · location display · last seen frame<br>Senior-friendly, accessibility-first</span>
+    <span class="brand" data-b="mobile">React Native / Flutter</span>
+  </div>
+  <div class="node glow-cyan" id="tts" style="left:710px; top:875px; width:170px;">
+    <span class="icon">🔊</span>
+    <span class="label">TTS</span>
+    <span class="sub">Speaks location aloud</span>
+    <span class="brand" data-b="tts">gTTS / ElevenLabs</span>
+  </div>
+  <div class="node glow-orange" id="reg" style="left:960px; top:870px; width:230px;">
+    <span class="icon">🏷️</span>
+    <span class="label">Object Registration</span>
+    <span class="sub">Pick objects + upload reference photos<br>keys · remote · wallet · phone · glasses</span>
+  </div>
+
+</div>
+</div>
+
+<!-- Legend — fixed bottom-right -->
+<div class="bottom-panel">
+  <div class="powered-by">
+    <span class="powered-label">Powered by</span>
+    <div class="powered-logos" id="poweredLogos"></div>
+  </div>
+  <div class="legend">
+    <span><span class="swatch solid"></span>Direct flow</span>
+    <span><span class="swatch dashed"></span>Data / registration flow</span>
+    <span><span class="source-swatch"></span>Upstream (hover)</span>
+    <span><span class="target-swatch"></span>Downstream (hover)</span>
+  </div>
+</div>
+
+<!-- Detail panel -->
+<aside class="inspector" id="inspector" aria-live="polite">
+  <span class="ins-close" id="insClose">esc ✕</span>
+  <div class="card">
+    <div class="ins-region" id="insRegion"></div>
+    <div class="ins-title"><span class="icon" id="insIcon"></span><span id="insTitle"></span></div>
+    <p class="ins-what" id="insWhat"></p>
+    <ul id="insFacts"></ul>
+    <div class="ins-src">tech · <span id="insSrc"></span></div>
+  </div>
+  <div class="ins-label" id="insLabel"></div>
+</aside>
+
+<script>
+const $ = id => document.getElementById(id);
+const edgeSvg = $('edgeSvg');
+
+// ── Tech brands ──
+const BRANDS = {
+  opencv:      { name: 'OpenCV',        mono: 'CV', color: '#5ee08f' },
+  ultralytics: { name: 'Ultralytics YOLO', mono: 'YO', color: '#6f9cff' },
+  meta:        { name: 'Meta · DINOv2', mono: 'M',  color: '#4a9af5' },
+  bytetrack:   { name: 'ByteTrack',     mono: 'BT', color: '#9aa6c4' },
+  sqlite:      { name: 'SQLite3',       mono: 'SQ', color: '#5aa9e6' },
+  django:      { name: 'Django',        mono: 'DJ', color: '#44b78b' },
+  vlm:         { name: 'Vision Language Model', mono: 'VL', color: '#f59e0b' },
+  whisper:     { name: 'Whisper / Google STT', mono: 'WH', color: '#a0a8c0' },
+  mobile:      { name: 'React Native / Flutter', mono: 'RN', color: '#61dafb' },
+  tts:         { name: 'gTTS / ElevenLabs', mono: 'TS', color: '#c084fc' },
+};
+const hexA = (hex, a) => {
+  const r = parseInt(hex.slice(1,3),16), g = parseInt(hex.slice(3,5),16), b = parseInt(hex.slice(5,7),16);
+  return `rgba(${r},${g},${b},${a})`;
+};
+const monoHTML = key => {
+  const b = BRANDS[key];
+  return `<span class="mono" style="background:${hexA(b.color,.14)};color:${b.color}">${b.mono}</span>`;
+};
+const nodeBrand = {};
+document.querySelectorAll('.brand[data-b]').forEach(el => {
+  const key = el.dataset.b, b = BRANDS[key];
+  el.style.background = hexA(b.color, .12);
+  el.style.color = b.color;
+  el.innerHTML = `<span class="brand-dot"></span>${el.textContent}`;
+  const node = el.closest('.node');
+  nodeBrand[node.id] = key;
+});
+nodeBrand.ref = 'meta';
+$('poweredLogos').innerHTML = Object.keys(BRANDS).map(k => `<span title="${BRANDS[k].name}">${monoHTML(k)}</span>`).join('');
+Object.entries(nodeBrand).forEach(([id, key]) => {
+  const c = document.createElement('div');
+  c.className = 'corner-logo';
+  c.innerHTML = monoHTML(key);
+  $(id).appendChild(c);
+});
+
+// ── Edges (same connections as the original) : [from, to, type, color, opts] ──
+const CYAN = '#06b6d4', GREEN = '#22c55e', PURPLE = '#a855f7', ORANGE = '#fb923c';
+const edges = [
+  ['cam1', 'rtsp', 'data', CYAN],
+  ['cam2', 'rtsp', 'data', CYAN, { fp: 'b', tp: 't+40', wp: [[620, 170], [300, 185]] }],
+  ['camn', 'rtsp', 'data', CYAN, { fp: 'b', tp: 't+60', wp: [[1020, 165], [320, 192]] }],
+  ['rtsp', 'yolo', 'solid'],
+  ['yolo', 'csrt', 'solid'],
+  ['csrt', 'dino', 'solid'],
+  ['dino', 'bt', 'solid'],
+  ['ref', 'dino', 'data', PURPLE],
+  ['bt', 'db', 'data', GREEN, { fp: 'b', tp: 't+60', wp: [[1090, 548], [300, 572]] }],
+  ['db', 'ref', 'data', PURPLE, { fp: 'r', tp: 'l', wp: [[430, 600], [660, 480]] }],
+  ['dj', 'db', 'data', PURPLE],
+  ['dj', 'vlm', 'solid'],
+  ['vlm', 'app', 'solid'],
+  ['stt', 'app', 'solid'],
+  ['app', 'dj', 'data', CYAN],
+  ['app', 'tts', 'solid'],
+  ['app', 'reg', 'solid', null, { fp: 'b', tp: 'b', wp: [[470, 1035], [1075, 1035]] }],
+  ['reg', 'dj', 'data', ORANGE],
+];
+
+const pipelineGroups = {
+  cap:  ['cam1', 'cam2', 'camn'],
+  proc: ['rtsp', 'yolo', 'csrt', 'dino', 'bt', 'ref'],
+  back: ['db', 'dj', 'vlm'],
+  mob:  ['stt', 'app', 'tts', 'reg'],
+};
+const regionMeta = {
+  cap:  { name: '① CCTV Camera Layer', color: '#06b6d4' },
+  proc: { name: '② Video Processing · Local Server', color: '#22c55e' },
+  back: { name: '③ Django Backend · SQLite3 · VLM', color: '#a855f7' },
+  mob:  { name: '④ Mobile Application & Registration', color: '#fb923c' },
+};
+const getPipeline = id => Object.keys(pipelineGroups).find(k => pipelineGroups[k].includes(id)) || null;
+
+const incomingEdges = {}, outgoingEdges = {};
+edges.forEach(([f, t]) => {
+  (incomingEdges[t] = incomingEdges[t] || []).push(f);
+  (outgoingEdges[f] = outgoingEdges[f] || []).push(t);
+});
+
+// ── Geometry ──
+function rect(id) {
+  const el = $(id);
+  const l = el.offsetLeft, t = el.offsetTop, w = el.offsetWidth, h = el.offsetHeight;
+  return { l, t, w, h, x: l + w / 2, y: t + h / 2, r: l + w, b: t + h };
+}
+const NORMAL = { t: [0, -1], b: [0, 1], l: [-1, 0], r: [1, 0] };
+function port(r, spec) {
+  const side = spec[0];
+  const off = spec.length > 1 ? parseFloat(spec.slice(1)) : 0;
+  if (side === 't') return [r.x + off, r.t];
+  if (side === 'b') return [r.x + off, r.b];
+  if (side === 'l') return [r.l, r.y + off];
+  return [r.r, r.y + off];
+}
+function autoSides(f, t) {
+  const dx = t.x - f.x, dy = t.y - f.y;
+  if (Math.abs(dy) > 30 && Math.abs(dy) > Math.abs(dx) * 0.5) return dy > 0 ? ['b', 't'] : ['t', 'b'];
+  return dx > 0 ? ['r', 'l'] : ['l', 'r'];
+}
+function catmullRom(pts, tension = 0.5) {
+  let d = `M ${pts[0][0]} ${pts[0][1]}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(i - 1, 0)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(i + 2, pts.length - 1)];
+    const c1x = p1[0] + (p2[0] - p0[0]) * tension / 3, c1y = p1[1] + (p2[1] - p0[1]) * tension / 3;
+    const c2x = p2[0] - (p3[0] - p1[0]) * tension / 3, c2y = p2[1] - (p3[1] - p1[1]) * tension / 3;
+    d += ` C ${c1x} ${c1y}, ${c2x} ${c2y}, ${p2[0]} ${p2[1]}`;
+  }
+  return d;
+}
+function edgePath(fromId, toId, opts = {}) {
+  const f = rect(fromId), t = rect(toId);
+  const [as, at] = autoSides(f, t);
+  const fs = opts.fp || as, ts = opts.tp || at;
+  const p1 = port(f, fs), p2 = port(t, ts);
+  const n1 = NORMAL[fs[0]], n2 = NORMAL[ts[0]];
+  if (opts.wp && opts.wp.length) {
+    const s1 = [p1[0] + n1[0] * 14, p1[1] + n1[1] * 14];
+    const s2 = [p2[0] + n2[0] * 14, p2[1] + n2[1] * 14];
+    return catmullRom([p1, s1, ...opts.wp, s2, p2], 0.5);
+  }
+  const dist = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+  const k = Math.max(18, Math.min(dist * 0.42, 70));
+  return `M ${p1[0]} ${p1[1]} C ${p1[0] + n1[0] * k} ${p1[1] + n1[1] * k}, ${p2[0] + n2[0] * k} ${p2[1] + n2[1] * k}, ${p2[0]} ${p2[1]}`;
+}
+
+// ── Build edges + particles ──
+const pathEls = [], particleEls = [];
+edges.forEach(([fromId, toId, type, color, opts]) => {
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('class', `edge-line edge-${type}`);
+  path.setAttribute('marker-end', 'url(#arrow)');
+  const base = color ? hexA(color, 0.28) : '';
+  if (base) path.style.stroke = base;
+  edgeSvg.appendChild(path);
+  const rec = { path, fromId, toId, type, color, opts: opts || {}, base };
+  pathEls.push(rec);
+  const count = color ? 2 : 1;
+  for (let i = 0; i < count; i++) {
+    const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    circle.setAttribute('r', color ? '2.5' : '2');
+    circle.setAttribute('fill', color || '#4a5068');
+    circle.setAttribute('opacity', '0');
+    edgeSvg.appendChild(circle);
+    particleEls.push({ circle, rec, delay: Math.random() * 4000 + i * 2000, speed: 1800 + Math.random() * 2200 });
+  }
+});
+function layoutEdges() {
+  pathEls.forEach(rec => {
+    rec.path.setAttribute('d', edgePath(rec.fromId, rec.toId, rec.opts));
+    rec.len = rec.path.getTotalLength();
+  });
+}
+layoutEdges();
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(layoutEdges);
+addEventListener('resize', layoutEdges);
+
+let particleStart = null;
+function animateParticles(ts) {
+  if (particleStart === null) particleStart = ts;
+  const elapsed = ts - particleStart;
+  const show = currentMode === 'explore';
+  particleEls.forEach(({ circle, rec, delay, speed }) => {
+    const op0 = parseFloat(rec.path.style.opacity || '1');
+    if (!show || !rec.len || op0 < 0.3) { circle.setAttribute('opacity', '0'); return; }
+    const t = ((elapsed - delay) % speed + speed) % speed / speed;
+    const pt = rec.path.getPointAtLength(t * rec.len);
+    circle.setAttribute('cx', pt.x);
+    circle.setAttribute('cy', pt.y);
+    let op = rec.color ? 0.7 : 0.35;
+    if (t < 0.08) op *= t / 0.08;
+    if (t > 0.88) op *= (1 - t) / 0.12;
+    circle.setAttribute('opacity', Math.max(0, op));
+  });
+  requestAnimationFrame(animateParticles);
+}
+
+// ── Tech badge ──
+const activeCompanyEl = $('activeCompany');
+function showCompanyBadge(nodeId) {
+  const key = nodeBrand[nodeId];
+  if (!key) { hideCompanyBadge(); return; }
+  const b = BRANDS[key];
+  const m = $('activeCompanyMono');
+  m.textContent = b.mono;
+  m.style.background = hexA(b.color, .14);
+  m.style.color = b.color;
+  $('activeCompanyName').textContent = b.name;
+  activeCompanyEl.classList.add('visible');
+  $(nodeId).classList.add('show-corner');
+}
+function hideCompanyBadge() {
+  activeCompanyEl.classList.remove('visible');
+  document.querySelectorAll('.node.show-corner').forEach(n => n.classList.remove('show-corner'));
+}
+
+// ── Explore highlight ──
+const allNodes = [...document.querySelectorAll('.node')];
+function resetEdgeStyle(rec) {
+  rec.path.style.stroke = rec.base;
+  rec.path.style.opacity = '';
+  rec.path.style.strokeWidth = '';
+  rec.path.setAttribute('marker-end', 'url(#arrow)');
+}
+function clearAllHighlights() {
+  allNodes.forEach(n => n.classList.remove('hover-target', 'pipe-highlight', 'source-highlight', 'target-highlight', 'hl-dim'));
+  pathEls.forEach(resetEdgeStyle);
+  hideCompanyBadge();
+}
+function highlightNode(nodeId) {
+  clearAllHighlights();
+  const pipe = getPipeline(nodeId);
+  const group = pipe ? pipelineGroups[pipe] : [];
+  const sources = incomingEdges[nodeId] || [];
+  const targets = outgoingEdges[nodeId] || [];
+  const connected = new Set([...sources, ...targets, nodeId, ...group]);
+
+  allNodes.forEach(n => { if (!connected.has(n.id)) n.classList.add('hl-dim'); });
+  $(nodeId).classList.add('hover-target');
+  showCompanyBadge(nodeId);
+  group.forEach(id => { if (id !== nodeId) $(id).classList.add('pipe-highlight'); });
+  sources.forEach(id => $(id).classList.add('source-highlight'));
+  targets.forEach(id => $(id).classList.add('target-highlight'));
+
+  pathEls.forEach(rec => {
+    const { path, fromId, toId, color } = rec;
+    const isDirect = fromId === nodeId || toId === nodeId;
+    const isPipe = group.includes(fromId) && group.includes(toId);
+    if (isDirect) {
+      path.style.stroke = color ? hexA(color, 0.85) : 'rgba(200, 210, 230, 0.5)';
+      path.style.strokeWidth = '2.5';
+      path.style.opacity = '1';
+      path.setAttribute('marker-end', 'url(#arrow-lit)');
+    } else if (isPipe) {
+      path.style.opacity = '0.4';
+    } else {
+      path.style.opacity = '0.06';
+    }
+  });
+}
+
+allNodes.forEach(node => {
+  node.addEventListener('mouseenter', () => {
+    if (currentMode !== 'explore' || activeDetailNode) return;
+    highlightNode(node.id);
+  });
+  node.addEventListener('mouseleave', () => {
+    if (currentMode !== 'explore' || activeDetailNode) return;
+    clearAllHighlights();
+  });
+  node.addEventListener('click', e => {
+    if (currentMode !== 'explore') return;
+    e.stopPropagation();
+    if (activeDetailNode === node.id) { hideDetails(); clearAllHighlights(); return; }
+    activeDetailNode = null;
+    highlightNode(node.id);
+    showDetails(node.id);
+  });
+});
+
+// ── Node details ──
+const DETAILS = {
+  cam1: { what: 'Home CCTV camera covering the living room. Its stream is one of the inputs the local server watches.',
+    facts: ['Location: <b>Living Room</b>', 'Encoding: <b>H.264 / H.265</b>', 'Streams to the RTSP Receiver'], tech: 'CCTV · RTSP · H.264 / H.265' },
+  cam2: { what: 'Home CCTV camera covering the bedroom or kitchen.',
+    facts: ['Location: <b>Bedroom / Kitchen</b>', 'Encoding: <b>H.264 / H.265</b>', 'Streams to the RTSP Receiver'], tech: 'CCTV · RTSP · H.264 / H.265' },
+  camn: { what: 'Any additional cameras placed around the home. The system scales to N cameras.',
+    facts: ['Location: <b>Other areas</b>', 'Encoding: <b>H.264 / H.265</b>', 'Streams to the RTSP Receiver'], tech: 'CCTV · RTSP · H.264 / H.265' },
+  rtsp: { what: 'Ingests the camera streams on the local server and extracts frames for processing.',
+    facts: ['Receives every camera stream', 'Extracts frames for YOLO detection'], tech: 'OpenCV / GStreamer' },
+  yolo: { what: 'Detects candidate objects in each frame.',
+    facts: ['Candidate objects: <b>keys · remote · wallet · phone · glasses</b>', 'Passes detections to the CSRT Tracker'], tech: 'YOLOv8 / YOLOv9' },
+  csrt: { what: 'Tracks object movement between detections, so the object is followed even when YOLO is not run on a frame.',
+    facts: ['Follows each detected object frame to frame', 'Hands tracked crops to DINOv2 Matching'], tech: 'OpenCV CSRT' },
+  dino: { what: 'Embeds detected crops and compares them with the embeddings of the objects the user registered. Only matches are kept.',
+    facts: ['Cosine similarity against <b>registered object embeddings</b>', 'Keeps matches only, drops look-alikes', 'Matched objects go on to ByteTrack'], tech: 'dinov2-small / base (ViT)' },
+  bt: { what: 'Keeps a consistent identity for each matched object across frames and records its movement history.',
+    facts: ['Cross-frame identity', 'Movement history', 'Stores <b>last known location + frame</b> in SQLite3'], tech: 'ByteTrack' },
+  ref: { what: 'DINOv2 vectors of the reference photos the user uploaded, loaded from SQLite3 for matching.',
+    facts: ['Built from <b>reference images</b>', 'Loaded from SQLite3', 'Used by DINOv2 Matching'], tech: 'DINOv2 · SQLite3' },
+  db: { what: 'File-based database that stores every tracked object and the registered references.',
+    facts: ['<b>Object · ID · Timestamp · Camera</b>', '<b>Bounding Box · Last Seen Frame · Embeddings</b>', 'File-based, zero-config'], tech: 'SQLite3' },
+  dj: { what: 'Backend that handles object registration and answers location queries from the app as JSON.',
+    facts: ['Object registration', 'Query endpoint', 'JSON responses'], tech: 'Django ORM + Django REST Framework' },
+  vlm: { what: 'Turns the stored location and last seen frame into a natural-language answer.',
+    facts: ['Natural-language location answer', 'Returns the <b>last seen frame</b>'], tech: 'LLaVA / Qwen-VL / GPT-4V' },
+  stt: { what: 'Converts the user\'s spoken question into text.',
+    facts: ['Voice → text', 'Feeds the Mobile Application'], tech: 'Whisper / Google STT' },
+  app: { what: 'The senior-friendly app used to ask where an object is and see the answer.',
+    facts: ['Voice & text queries', 'Location display · last seen frame', '<b>Senior-friendly, accessibility-first</b>'], tech: 'React Native / Flutter' },
+  tts: { what: 'Reads the location answer aloud.',
+    facts: ['Speaks location aloud'], tech: 'gTTS / ElevenLabs' },
+  reg: { what: 'Lets the user pick which objects to track and upload reference photos of them.',
+    facts: ['Pick objects + upload reference photos', '<b>keys · remote · wallet · phone · glasses</b>', 'Sent to the Django Backend'], tech: 'Mobile app → Django REST' },
+};
+
+const inspector = $('inspector');
+let activeDetailNode = null;
+function showDetails(nodeId) {
+  const d = DETAILS[nodeId];
+  if (!d) return;
+  const el = $(nodeId);
+  const reg = regionMeta[getPipeline(nodeId)];
+  allNodes.forEach(n => n.classList.remove('selected'));
+  el.classList.add('selected');
+  activeDetailNode = nodeId;
+  $('insRegion').textContent = reg ? reg.name : '';
+  $('insRegion').style.color = reg ? reg.color : '';
+  $('insIcon').textContent = el.querySelector('.icon').textContent;
+  $('insTitle').textContent = el.querySelector('.label').textContent;
+  $('insWhat').textContent = d.what;
+  $('insFacts').innerHTML = d.facts.map(f => `<li>${f}</li>`).join('');
+  $('insSrc').textContent = d.tech;
+  $('insLabel').textContent = el.querySelector('.label').textContent;
+  inspector.classList.add('visible');
+  document.body.classList.add('panel-open');
+  setTimeout(() => scrollToNode(nodeId, true), 120);
+}
+function hideDetails() {
+  if (!activeDetailNode) return;
+  activeDetailNode = null;
+  allNodes.forEach(n => n.classList.remove('selected'));
+  inspector.classList.remove('visible');
+  document.body.classList.remove('panel-open');
+}
+$('insClose').addEventListener('click', e => { e.stopPropagation(); hideDetails(); if (currentMode === 'explore') clearAllHighlights(); });
+document.addEventListener('click', e => {
+  if (currentMode !== 'explore' || !activeDetailNode) return;
+  if (inspector.contains(e.target)) return;
+  hideDetails();
+  clearAllHighlights();
+});
+
+// ── Data flow paths (same three flows as the original) ──
+const flowPaths = [
+  { name: 'Registration → Django → SQLite3 → DINOv2 reference embeddings', nodes: ['app', 'reg', 'dj', 'db', 'ref', 'dino'] },
+  { name: 'Detect → CSRT track → DINOv2 verify → ByteTrack → SQLite3', nodes: ['cam1', 'rtsp', 'yolo', 'csrt', 'dino', 'bt', 'db'] },
+  { name: 'Voice query → Django → SQLite3 → VLM → spoken answer', nodes: ['stt', 'app', 'dj', 'db', 'dj', 'vlm', 'app', 'tts'] },
+];
+
+// ── Modes ──
+let currentMode = 'explore';
+let flowRunning = false, currentFlowIndex = 0, flowAbort = null, flowSkipped = false;
+const btnExplore = $('btn-explore'), btnFlow = $('btn-flow'), btnShowcase = $('btn-showcase');
+const flowLabel = $('flowLabel'), flowNav = $('flowNav'), flowCounter = $('flowCounter');
+
+function setMode(mode) {
+  stopFlowAnimation();
+  stopShowcase();
+  clearAllHighlights();
+  clearFlowHighlights();
+  clearShowcaseHighlights();
+  hideDetails();
+  flowNav.classList.remove('visible');
+
+  currentMode = mode;
+  document.body.classList.toggle('mode-showcase', mode === 'showcase');
+  [btnExplore, btnFlow, btnShowcase].forEach(b => b.classList.remove('active', 'active-showcase'));
+  if (mode === 'explore') btnExplore.classList.add('active');
+  else if (mode === 'flow') { btnFlow.classList.add('active'); startFlowAnimation(); }
+  else if (mode === 'showcase') { btnShowcase.classList.add('active-showcase'); startShowcase(); }
+}
+btnExplore.addEventListener('click', () => setMode('explore'));
+btnFlow.addEventListener('click', () => setMode('flow'));
+btnShowcase.addEventListener('click', () => setMode('showcase'));
+
+function clearFlowHighlights() {
+  allNodes.forEach(n => n.classList.remove('flow-active', 'flow-visited', 'flow-dimmed'));
+  pathEls.forEach(({ path }) => path.classList.remove('flow-lit', 'flow-lit-trail', 'flow-dimmed'));
+}
+// Either direction, so a flow can step back along an edge (Django ⇄ SQLite3)
+const findEdgePath = (a, b) => pathEls.find(e => (e.fromId === a && e.toId === b) || (e.fromId === b && e.toId === a));
+
+function scrollToNode(nodeId, force) {
+  const el = $(nodeId);
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  const margin = 120;
+  if (force || r.top < margin || r.bottom > innerHeight - margin) {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+  }
+}
+function flowSleep(ms) {
+  return new Promise(resolve => {
+    const id = setTimeout(() => resolve(true), ms * (window.flowSpeedMultiplier || 1));
+    flowAbort = () => { clearTimeout(id); resolve(false); };
+  });
+}
+
+async function animateFlowPath({ name, nodes }) {
+  flowLabel.textContent = name;
+  flowCounter.textContent = `${currentFlowIndex + 1} / ${flowPaths.length}`;
+  flowNav.classList.add('visible');
+  const set = new Set(nodes);
+  allNodes.forEach(n => { if (!set.has(n.id)) n.classList.add('flow-dimmed'); });
+  pathEls.forEach(({ path }) => path.classList.add('flow-dimmed'));
+
+  for (let i = 0; i < nodes.length; i++) {
+    if (!flowRunning) return;
+    const el = $(nodes[i]);
+    if (i > 0) {
+      const edge = findEdgePath(nodes[i - 1], nodes[i]);
+      if (edge) { edge.path.classList.remove('flow-dimmed', 'flow-lit-trail'); edge.path.classList.add('flow-lit'); }
+      const prev = $(nodes[i - 1]);
+      prev.classList.remove('flow-active');
+      prev.classList.add('flow-visited');
+    }
+    el.classList.remove('flow-dimmed', 'flow-visited');
+    el.classList.add('flow-active');
+    scrollToNode(nodes[i]);
+    const ok = await flowSleep(850);
+    if (!ok || !flowRunning) return;
+    if (i > 0) {
+      const edge = findEdgePath(nodes[i - 1], nodes[i]);
+      if (edge) { edge.path.classList.remove('flow-lit'); edge.path.classList.add('flow-lit-trail'); }
+    }
+  }
+  const ok2 = await flowSleep(1400);
+  if (!ok2 || !flowRunning) return;
+  clearFlowHighlights();
+  await flowSleep(300);
+}
+async function flowLoop() {
+  flowRunning = true;
+  while (flowRunning) {
+    flowSkipped = false;
+    await animateFlowPath(flowPaths[currentFlowIndex]);
+    if (!flowRunning) break;
+    if (!flowSkipped) currentFlowIndex = (currentFlowIndex + 1) % flowPaths.length;
+  }
+}
+function skipToFlow(idx) {
+  if (currentMode !== 'flow') return;
+  flowSkipped = true;
+  currentFlowIndex = ((idx % flowPaths.length) + flowPaths.length) % flowPaths.length;
+  clearFlowHighlights();
+  if (flowAbort) flowAbort();
+}
+function startFlowAnimation() { stopFlowAnimation(); flowLoop(); }
+function stopFlowAnimation() { flowRunning = false; if (flowAbort) flowAbort(); clearFlowHighlights(); }
+
+// ── Showcase ──
+const showcaseNodeIds = ['rtsp', 'yolo', 'csrt', 'dino', 'bt', 'ref', 'db', 'dj', 'vlm', 'app', 'reg'];
+let showcaseRunning = false, showcaseAbort = null, showcaseIndex = 0;
+
+function clearShowcaseHighlights() {
+  allNodes.forEach(n => n.classList.remove('showcase-active', 'showcase-dimmed'));
+  pathEls.forEach(({ path }) => path.classList.remove('showcase-lit', 'showcase-dimmed'));
+  hideCompanyBadge();
+}
+function showcaseSleep(ms) {
+  return new Promise(resolve => {
+    const id = setTimeout(() => resolve(true), ms * (window.flowSpeedMultiplier || 1));
+    showcaseAbort = () => { clearTimeout(id); resolve(false); };
+  });
+}
+async function showcaseLoop() {
+  showcaseRunning = true;
+  while (showcaseRunning) {
+    const nodeId = showcaseNodeIds[showcaseIndex];
+    clearShowcaseHighlights();
+    const pipe = getPipeline(nodeId);
+    const group = pipe ? pipelineGroups[pipe] : [];
+    const connected = new Set([...(incomingEdges[nodeId] || []), ...(outgoingEdges[nodeId] || []), nodeId, ...group]);
+    allNodes.forEach(n => { if (!connected.has(n.id)) n.classList.add('showcase-dimmed'); });
+    pathEls.forEach(({ path, fromId, toId }) => {
+      const direct = fromId === nodeId || toId === nodeId;
+      const inPipe = group.includes(fromId) && group.includes(toId);
+      if (direct) path.classList.add('showcase-lit');
+      else if (!inPipe) path.classList.add('showcase-dimmed');
+    });
+    $(nodeId).classList.add('showcase-active');
+    showCompanyBadge(nodeId);
+    showDetails(nodeId);
+    flowLabel.textContent = $(nodeId).querySelector('.label').textContent;
+    flowCounter.textContent = `${showcaseIndex + 1} / ${showcaseNodeIds.length}`;
+    flowNav.classList.add('visible');
+
+    const ok = await showcaseSleep(3200);
+    if (!showcaseRunning) break;
+    if (ok) showcaseIndex = (showcaseIndex + 1) % showcaseNodeIds.length;
+  }
+}
+function startShowcase() { stopShowcase(); showcaseLoop(); }
+function stopShowcase() { showcaseRunning = false; if (showcaseAbort) showcaseAbort(); clearShowcaseHighlights(); }
+function stepShowcase(d) {
+  showcaseIndex = (showcaseIndex + d + showcaseNodeIds.length) % showcaseNodeIds.length;
+  if (showcaseAbort) showcaseAbort();
+}
+
+// ── Keyboard ──
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+    const d = e.key === 'ArrowRight' ? 1 : -1;
+    if (currentMode === 'flow') { e.preventDefault(); skipToFlow(currentFlowIndex + d); }
+    if (currentMode === 'showcase') { e.preventDefault(); stepShowcase(d); }
+  }
+  if (e.key === 'Escape' && currentMode === 'explore') { hideDetails(); clearAllHighlights(); }
+  if (e.key === '1') setMode('explore');
+  if (e.key === '2') setMode('flow');
+  if (e.key === '3') setMode('showcase');
+});
+$('btn-prev').addEventListener('click', () => currentMode === 'showcase' ? stepShowcase(-1) : skipToFlow(currentFlowIndex - 1));
+$('btn-next').addEventListener('click', () => currentMode === 'showcase' ? stepShowcase(1) : skipToFlow(currentFlowIndex + 1));
+
+// ── Staggered entrance ──
+allNodes.forEach(n => n.classList.add('entering'));
+document.querySelectorAll('.region').forEach((r, i) => setTimeout(() => r.classList.add('shown'), 200 + i * 150));
+allNodes.forEach((n, i) => setTimeout(() => n.classList.remove('entering'), 80 + i * 50));
+edgeSvg.style.opacity = '0';
+edgeSvg.style.transition = 'opacity 1s ease';
+setTimeout(() => { edgeSvg.style.opacity = '1'; }, 600);
+
+requestAnimationFrame(animateParticles);
+</script>
+</body>
+</html>
