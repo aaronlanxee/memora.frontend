@@ -4,7 +4,9 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:memora/api_service.dart';
+import 'package:memora/services/api_service.dart';
+import 'package:memora/base/form_widgets.dart';
+import 'package:memora/base/ui.dart';
 import 'package:memora/theme.dart';
 
 class RegisterObjectScreen extends StatefulWidget {
@@ -22,6 +24,11 @@ class _RegisterObjectScreenState extends State<RegisterObjectScreen> {
   File? _selectedImage;
 
   bool _isSubmitting = false;
+
+  // Inline errors (stay visible next to the field they belong to)
+  String? _nameError;
+  String? _photoError;
+  String? _formError;
 
   @override
   void dispose() {
@@ -41,6 +48,7 @@ class _RegisterObjectScreenState extends State<RegisterObjectScreen> {
       if (image != null && mounted) {
         setState(() {
           _selectedImage = File(image.path);
+          _photoError = null;
         });
       }
     } catch (e) {
@@ -60,6 +68,7 @@ class _RegisterObjectScreenState extends State<RegisterObjectScreen> {
       if (image != null && mounted) {
         setState(() {
           _selectedImage = File(image.path);
+          _photoError = null;
         });
       }
     } catch (e) {
@@ -71,59 +80,36 @@ class _RegisterObjectScreenState extends State<RegisterObjectScreen> {
   void _showImageOptions() {
     showModalBottomSheet(
       context: context,
-      backgroundColor: white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(
-          top: Radius.circular(20),
-        ),
-      ),
       builder: (context) {
         return SafeArea(
           child: Padding(
-            padding: const EdgeInsets.all(20),
+            padding: const EdgeInsets.fromLTRB(
+              Space.md, 0, Space.md, Space.md,
+            ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text(
-                  'Choose an Image',
-                  style: TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.bold,
-                    color: darkNavy,
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    Space.sm, 0, Space.sm, Space.sm,
+                  ),
+                  child: Text(
+                    'Add a photo',
+                    style: context.text.titleLarge,
                   ),
                 ),
-                const SizedBox(height: 20),
                 ListTile(
-                  leading: const Icon(
-                    Icons.camera_alt,
-                    color: darkNavy,
-                    size: 30,
-                  ),
-                  title: const Text(
-                    'Take a Photo',
-                    style: TextStyle(
-                      fontSize: 18,
-                      color: darkNavy,
-                    ),
-                  ),
+                  leading: const Icon(Icons.photo_camera_outlined, size: 28),
+                  title: const Text('Take a photo'),
                   onTap: () {
                     Navigator.pop(context);
                     _captureImage();
                   },
                 ),
                 ListTile(
-                  leading: const Icon(
-                    Icons.photo_library,
-                    color: darkNavy,
-                    size: 30,
-                  ),
-                  title: const Text(
-                    'Choose from Gallery',
-                    style: TextStyle(
-                      fontSize: 18,
-                      color: darkNavy,
-                    ),
-                  ),
+                  leading: const Icon(Icons.photo_library_outlined, size: 28),
+                  title: const Text('Choose from gallery'),
                   onTap: () {
                     Navigator.pop(context);
                     _uploadImage();
@@ -131,17 +117,14 @@ class _RegisterObjectScreenState extends State<RegisterObjectScreen> {
                 ),
                 if (_selectedImage != null)
                   ListTile(
-                    leading: const Icon(
+                    leading: Icon(
                       Icons.delete_outline,
-                      color: Colors.red,
-                      size: 30,
+                      color: context.status.danger,
+                      size: 28,
                     ),
-                    title: const Text(
-                      'Remove Image',
-                      style: TextStyle(
-                        fontSize: 18,
-                        color: Colors.red,
-                      ),
+                    title: Text(
+                      'Remove photo',
+                      style: TextStyle(color: context.status.danger),
                     ),
                     onTap: () {
                       Navigator.pop(context);
@@ -162,13 +145,15 @@ class _RegisterObjectScreenState extends State<RegisterObjectScreen> {
   Future<void> _registerObject() async {
     final String name = _nameController.text.trim();
 
-    if (name.isEmpty) {
-      _showMessage('Please enter the object name.');
-      return;
-    }
+    setState(() {
+      _nameError = name.isEmpty ? 'Please give the item a name.' : null;
+      _photoError = _selectedImage == null
+          ? 'Please take or choose a photo of the item.'
+          : null;
+      _formError = null;
+    });
 
-    if (_selectedImage == null) {
-      _showMessage('Please capture or upload an image.');
+    if (name.isEmpty || _selectedImage == null) {
       return;
     }
 
@@ -195,7 +180,15 @@ class _RegisterObjectScreenState extends State<RegisterObjectScreen> {
       if (response.statusCode != null &&
           response.statusCode! >= 200 &&
           response.statusCode! < 300) {
-        _showMessage('Object registered successfully!');
+        // The server may warn that the photo can't be used yet
+        final data = response.data;
+        final warning = data is Map ? data['warning']?.toString() : null;
+
+        _showMessage(
+          warning == null || warning.isEmpty
+              ? '"$name" was added. Memora will look for it.'
+              : warning,
+        );
 
         _nameController.clear();
 
@@ -206,7 +199,7 @@ class _RegisterObjectScreenState extends State<RegisterObjectScreen> {
         // Return to the previous screen after successful registration.
         Navigator.pop(context, true);
       } else {
-        _showMessage('Failed to register object.');
+        setState(() => _formError = 'Could not add the item.');
       }
     } on DioException catch (e) {
       debugPrint('Registration error: ${e.response?.data ?? e.message}');
@@ -214,7 +207,7 @@ class _RegisterObjectScreenState extends State<RegisterObjectScreen> {
       if (!mounted) return;
 
       final responseData = e.response?.data;
-      String message = 'Failed to register object. Please try again.';
+      String message = 'Could not add the item. Please try again.';
 
       if (responseData is Map) {
         message = responseData['error']?.toString() ??
@@ -222,12 +215,12 @@ class _RegisterObjectScreenState extends State<RegisterObjectScreen> {
             message;
       }
 
-      _showMessage(message);
+      setState(() => _formError = message);
     } catch (e) {
       if (!mounted) return;
 
       debugPrint('Unexpected registration error: $e');
-      _showMessage('An unexpected error occurred.');
+      setState(() => _formError = 'An unexpected error occurred.');
     } finally {
       if (mounted) {
         setState(() {
@@ -241,10 +234,143 @@ class _RegisterObjectScreenState extends State<RegisterObjectScreen> {
     if (!mounted) return;
 
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message),
-        backgroundColor: darkNavy,
-        behavior: SnackBarBehavior.floating,
+      SnackBar(content: Text(message)),
+    );
+  }
+
+  Widget _stepLabel(String number, String title) {
+    return Row(
+      children: [
+        ExcludeSemantics(
+          child: Container(
+            width: 32,
+            height: 32,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: context.colors.primaryContainer,
+              shape: BoxShape.circle,
+            ),
+            child: Text(
+              number,
+              style: context.text.titleSmall?.copyWith(
+                color: context.colors.onPrimaryContainer,
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: Space.sm + 4),
+        Semantics(
+          header: true,
+          label: 'Step $number: $title',
+          excludeSemantics: true,
+          child: Text(title, style: context.text.titleLarge),
+        ),
+      ],
+    );
+  }
+
+  Widget _photoArea() {
+    final hasError = _photoError != null;
+    final borderColor = hasError
+        ? context.colors.error
+        : (_selectedImage != null
+        ? context.colors.outlineVariant
+        : context.colors.outline);
+
+    return Semantics(
+      button: true,
+      label: _selectedImage == null
+          ? 'Add a photo of the item'
+          : 'Change the photo',
+      excludeSemantics: true,
+      child: Material(
+        color: context.colors.surfaceContainer,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(Radii.lg),
+          side: BorderSide(color: borderColor, width: 1.5),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: _isSubmitting ? null : _showImageOptions,
+          child: SizedBox(
+            height: 240,
+            width: double.infinity,
+            child: _selectedImage != null
+                ? Stack(
+              fit: StackFit.expand,
+              children: [
+                Image.file(
+                  _selectedImage!,
+                  fit: BoxFit.contain,
+                  errorBuilder: (context, error, stackTrace) {
+                    return Icon(
+                      Icons.broken_image_outlined,
+                      size: 56,
+                      color: context.colors.onSurfaceVariant,
+                    );
+                  },
+                ),
+                Positioned(
+                  right: Space.sm + 4,
+                  bottom: Space.sm + 4,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: Space.sm + 4,
+                      vertical: Space.sm,
+                    ),
+                    decoration: BoxDecoration(
+                      color: context.colors.surfaceContainer,
+                      borderRadius: BorderRadius.circular(Radii.sm),
+                      border: Border.all(color: context.colors.outline),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.edit_outlined,
+                          size: 20,
+                          color: context.colors.primary,
+                        ),
+                        const SizedBox(width: Space.xs + 2),
+                        Text(
+                          'Change',
+                          style: context.text.labelLarge?.copyWith(
+                            color: context.colors.primary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            )
+                : Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  Icons.add_a_photo_outlined,
+                  size: 56,
+                  color: context.colors.primary,
+                ),
+                const SizedBox(height: Space.md),
+                Text('Add a photo', style: context.text.titleMedium),
+                const SizedBox(height: Space.xs),
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: Space.lg,
+                  ),
+                  child: Text(
+                    'Tap to take a photo or choose one',
+                    textAlign: TextAlign.center,
+                    style: context.text.bodyMedium?.copyWith(
+                      color: context.colors.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -252,254 +378,150 @@ class _RegisterObjectScreenState extends State<RegisterObjectScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: white,
       appBar: AppBar(
-        title: const Text(
-          'Register Object',
-          style: TextStyle(
-            color: darkNavy,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-        centerTitle: true,
-        backgroundColor: white,
-        foregroundColor: darkNavy,
-        elevation: 0,
+        title: const Text('Add item'),
       ),
       body: SafeArea(
         child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'Add a New Object',
-                style: TextStyle(
-                  fontSize: 26,
-                  fontWeight: FontWeight.bold,
-                  color: darkNavy,
-                ),
-              ),
-              const SizedBox(height: 8),
-              const Text(
-                'Enter the object name and add a clear photo '
-                    'so Memora can help you find it.',
-                style: TextStyle(
-                  fontSize: 16,
-                  color: Colors.black54,
-                  height: 1.5,
-                ),
-              ),
-              const SizedBox(height: 28),
-
-              // Image selection area.
-              const Text(
-                'Object Image',
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                  color: darkNavy,
-                ),
-              ),
-              const SizedBox(height: 12),
-
-              GestureDetector(
-                onTap: _showImageOptions,
-                child: Container(
-                  height: 250,
-                  width: double.infinity,
-                  decoration: BoxDecoration(
-                    color: Colors.grey.shade100,
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(
-                      color: indigoPurple,
-                      width: 2,
-                    ),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: _selectedImage != null
-                      ? Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      Image.file(
-                        _selectedImage!,
-                        fit: BoxFit.contain,
-                        errorBuilder: (context, error, stackTrace) {
-                          return const Icon(
-                            Icons.broken_image,
-                            size: 60,
-                            color: Colors.grey,
-                          );
-                        },
-                      ),
-                      Positioned(
-                        right: 12,
-                        bottom: 12,
-                        child: Container(
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            color: white,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: const Icon(
-                            Icons.edit,
-                            color: darkNavy,
-                            size: 26,
-                          ),
-                        ),
-                      ),
-                    ],
-                  )
-                      : const Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(
-                        Icons.add_a_photo_outlined,
-                        size: 70,
-                        color: indigoPurple,
-                      ),
-                      SizedBox(height: 16),
-                      Text(
-                        'Add Object Photo',
-                        style: TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
-                          color: darkNavy,
-                        ),
-                      ),
-                      SizedBox(height: 8),
-                      Text(
-                        'Tap to capture or upload an image',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 15,
-                          color: Colors.black54,
-                        ),
-                      ),
-                    ],
+          padding: const EdgeInsets.fromLTRB(
+            Space.lg, Space.sm, Space.lg, Space.xl,
+          ),
+          child: ReadableWidth(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Add a clear photo and a name so Memora can '
+                      'recognise this item on the camera.',
+                  style: context.text.bodyLarge?.copyWith(
+                    color: context.colors.onSurfaceVariant,
                   ),
                 ),
-              ),
 
-              const SizedBox(height: 16),
+                const SizedBox(height: Space.lg),
 
-              // Camera and gallery buttons.
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _isSubmitting ? null : _captureImage,
-                      icon: const Icon(Icons.camera_alt),
-                      label: const Text('Camera'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: darkNavy,
-                        side: const BorderSide(color: indigoPurple),
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _isSubmitting ? null : _uploadImage,
-                      icon: const Icon(Icons.photo_library),
-                      label: const Text('Gallery'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: darkNavy,
-                        side: const BorderSide(color: indigoPurple),
-                        padding: const EdgeInsets.symmetric(vertical: 14),
+                // ---------------- STEP 1: PHOTO ----------------
+                _stepLabel('1', 'Photo'),
+                const SizedBox(height: Space.sm + 4),
+
+                _photoArea(),
+
+                if (_photoError != null) ...[
+                  const SizedBox(height: Space.sm),
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      _photoError!,
+                      style: context.text.bodyMedium?.copyWith(
+                        color: context.colors.error,
                       ),
                     ),
                   ),
                 ],
-              ),
 
-              const SizedBox(height: 28),
+                const SizedBox(height: Space.sm + 4),
 
-              // Object name input.
-              const Text(
-                'Object Name',
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                  color: darkNavy,
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _isSubmitting ? null : _captureImage,
+                        icon: const Icon(Icons.photo_camera_outlined),
+                        label: const Text('Camera'),
+                      ),
+                    ),
+                    const SizedBox(width: Space.sm + 4),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _isSubmitting ? null : _uploadImage,
+                        icon: const Icon(Icons.photo_library_outlined),
+                        label: const Text('Gallery'),
+                      ),
+                    ),
+                  ],
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _nameController,
-                enabled: !_isSubmitting,
-                textCapitalization: TextCapitalization.words,
-                style: const TextStyle(
-                  fontSize: 18,
-                  color: darkNavy,
-                ),
-                decoration: InputDecoration(
-                  hintText: 'e.g. Keys, Wallet, Medicine',
-                  hintStyle: const TextStyle(color: Colors.grey),
-                  prefixIcon: const Icon(
-                    Icons.label_outline,
-                    color: indigoPurple,
-                  ),
-                  filled: true,
-                  fillColor: Colors.grey.shade100,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(
-                      color: Colors.grey.shade300,
-                    ),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: const BorderSide(
-                      color: indigoPurple,
-                      width: 2,
-                    ),
-                  ),
-                ),
-              ),
 
-              const SizedBox(height: 32),
+                const SizedBox(height: Space.sm),
+                _tip(
+                  'Photograph the item on its own, filling most of the '
+                      'picture, in good light.',
+                ),
 
-              // Register button.
-              SizedBox(
-                height: 58,
-                child: ElevatedButton.icon(
-                  onPressed: _isSubmitting ? null : _registerObject,
-                  icon: _isSubmitting
-                      ? const SizedBox(
-                    width: 22,
-                    height: 22,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: darkNavy,
-                    ),
-                  )
-                      : const Icon(Icons.check_circle_outline),
-                  label: Text(
-                    _isSubmitting ? 'Registering...' : 'Register Object',
-                    style: const TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: pastelYellow,
-                    foregroundColor: darkNavy,
-                    disabledBackgroundColor: Colors.grey.shade300,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
-                    ),
+                const SizedBox(height: Space.xl),
+
+                // ---------------- STEP 2: NAME ----------------
+                _stepLabel('2', 'Name'),
+                const SizedBox(height: Space.sm + 4),
+
+                TextField(
+                  controller: _nameController,
+                  enabled: !_isSubmitting,
+                  textCapitalization: TextCapitalization.words,
+                  textInputAction: TextInputAction.done,
+                  style: context.text.bodyLarge,
+                  onChanged: (_) {
+                    if (_nameError != null) {
+                      setState(() => _nameError = null);
+                    }
+                  },
+                  onSubmitted: (_) {
+                    if (!_isSubmitting) _registerObject();
+                  },
+                  decoration: InputDecoration(
+                    labelText: 'Item name',
+                    hintText: 'e.g. Keys, Mug, Bag',
+                    helperText: 'Use a simple, everyday word. You can ask '
+                        'for it by this name later.',
+                    helperMaxLines: 2,
+                    errorText: _nameError,
+                    errorMaxLines: 2,
+                    prefixIcon: const Icon(Icons.label_outline),
                   ),
                 ),
-              ),
-            ],
+
+                const SizedBox(height: Space.xl),
+
+                if (_formError != null) ...[
+                  FormErrorBanner(_formError!),
+                  const SizedBox(height: Space.md),
+                ],
+
+                PrimaryButton(
+                  label: 'Add item',
+                  busyLabel: 'Adding...',
+                  icon: Icons.check_rounded,
+                  busy: _isSubmitting,
+                  onPressed: _registerObject,
+                ),
+              ],
+            ),
           ),
         ),
       ),
+    );
+  }
+
+  Widget _tip(String text) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        ExcludeSemantics(
+          child: Icon(
+            Icons.lightbulb_outline,
+            size: 20,
+            color: context.colors.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(width: Space.sm),
+        Expanded(
+          child: Text(
+            text,
+            style: context.text.bodyMedium?.copyWith(
+              color: context.colors.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

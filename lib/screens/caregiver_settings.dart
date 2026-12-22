@@ -1,6 +1,7 @@
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
-import 'package:memora/api_service.dart';
+import 'package:memora/base/ui.dart';
+import 'package:memora/services/api_service.dart';
 import 'package:memora/theme.dart';
 import 'login.dart';
 
@@ -17,7 +18,37 @@ class _CaregiverSettingsScreenState extends State<CaregiverSettingsScreen> {
   bool _emergencyAlerts = true;
   bool _isLoggingOut = false;
 
+  void _showError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
   Future<void> _logout() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        icon: Icon(Icons.logout_rounded, color: context.colors.primary),
+        title: const Text('Sign out?'),
+        content: const Text(
+          'You will need your username and password to sign in again.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Sign out'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
     setState(() => _isLoggingOut = true);
 
     try {
@@ -39,31 +70,15 @@ class _CaregiverSettingsScreenState extends State<CaregiverSettingsScreen> {
             );
           }
         } else {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text('Logout failed: \$message')),
-            );
-          }
+          _showError('Sign out failed: $message');
         }
       } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Failed to connect to server: \${response.statusCode}')),
-          );
-        }
+        _showError('Could not reach the server (${response.statusCode}).');
       }
     } on DioException catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error: \${e.message}')),
-        );
-      }
+      _showError('Error: ${e.message}');
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error: \$e')),
-        );
-      }
+      _showError('Error: $e');
     } finally {
       if (mounted) {
         setState(() => _isLoggingOut = false);
@@ -71,143 +86,166 @@ class _CaregiverSettingsScreenState extends State<CaregiverSettingsScreen> {
     }
   }
 
+  Widget _group(List<Widget> tiles) {
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        children: [
+          for (int i = 0; i < tiles.length; i++) ...[
+            if (i > 0)
+              Divider(
+                height: 1,
+                indent: 72,
+                color: context.colors.outlineVariant,
+              ),
+            tiles[i],
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _leadingIcon(IconData icon, {Color? color}) {
+    return ExcludeSemantics(
+      child: Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: context.colors.primaryContainer,
+          borderRadius: BorderRadius.circular(Radii.sm),
+        ),
+        child: Icon(
+          icon,
+          color: color ?? context.colors.onPrimaryContainer,
+        ),
+      ),
+    );
+  }
+
+  Widget _switchTile({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+  }) {
+    return SwitchListTile(
+      secondary: _leadingIcon(icon),
+      title: Text(title),
+      subtitle: Text(subtitle),
+      value: value,
+      onChanged: onChanged,
+    );
+  }
+
+  Widget _linkTile({
+    required IconData icon,
+    required String title,
+    VoidCallback? onTap,
+  }) {
+    return ListTile(
+      leading: _leadingIcon(icon),
+      title: Text(title),
+      trailing: const Icon(Icons.chevron_right_rounded),
+      onTap: onTap,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: const Text("Settings"),
-        centerTitle: true,
-        backgroundColor: white,
-      ),
-      body: ListView(
-        padding: const EdgeInsets.all(16.0),
-        children: [
-          const Text(
-            "Caregiver Preferences",
-            style: TextStyle(
-              fontSize: 20,
-              fontWeight: FontWeight.bold,
-              color: white,
+      body: SafeArea(
+        bottom: false,
+        child: ListView(
+          padding: const EdgeInsets.only(bottom: Space.xl),
+          children: [
+            const ScreenHeader(
+              title: 'Settings',
+              subtitle: 'Preferences for you and your caregiver',
             ),
-          ),
-          const SizedBox(height: 20),
-          Container(
-            decoration: BoxDecoration(
-              border: Border.all(color: darkNavy, width: 2.0),
-              borderRadius: BorderRadius.circular(12.0),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: Space.md),
+              child: ReadableWidth(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const SectionLabel('Caregiver preferences'),
+                    _group([
+                      _switchTile(
+                        icon: Icons.notifications_outlined,
+                        title: 'Notifications',
+                        subtitle: 'Receive alerts and updates',
+                        value: _notificationsEnabled,
+                        onChanged: (value) =>
+                            setState(() => _notificationsEnabled = value),
+                      ),
+                      _switchTile(
+                        icon: Icons.location_on_outlined,
+                        title: 'Location sharing',
+                        subtitle: 'Share location with trusted contacts',
+                        value: _locationSharing,
+                        onChanged: (value) =>
+                            setState(() => _locationSharing = value),
+                      ),
+                      _switchTile(
+                        icon: Icons.warning_amber_rounded,
+                        title: 'Emergency alerts',
+                        subtitle: 'Send automatic alerts in emergencies',
+                        value: _emergencyAlerts,
+                        onChanged: (value) =>
+                            setState(() => _emergencyAlerts = value),
+                      ),
+                    ]),
+
+                    const SectionLabel('Account'),
+                    _group([
+                      _linkTile(
+                        icon: Icons.person_outline,
+                        title: 'Caregiver profile',
+                        onTap: () {
+                          // TODO: Navigate to profile screen
+                        },
+                      ),
+                      _linkTile(
+                        icon: Icons.shield_outlined,
+                        title: 'Privacy & security',
+                        onTap: () {
+                          // TODO: Navigate to privacy settings
+                        },
+                      ),
+                    ]),
+
+                    const SizedBox(height: Space.lg),
+
+                    OutlinedButton.icon(
+                      onPressed: _isLoggingOut ? null : _logout,
+                      icon: _isLoggingOut
+                          ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                          : Icon(
+                        Icons.logout_rounded,
+                        color: context.status.danger,
+                      ),
+                      label: Text(
+                        _isLoggingOut ? 'Signing out...' : 'Sign out',
+                        style: TextStyle(color: context.status.danger),
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        side: BorderSide(
+                          color: context.status.danger,
+                          width: 1.5,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
-            margin: const EdgeInsets.only(bottom: 12.0),
-            padding: const EdgeInsets.all(8.0),
-            child: SwitchListTile(
-              title: const Text("Enable Notifications"),
-              subtitle: const Text("Receive alerts and updates"),
-              value: _notificationsEnabled,
-              onChanged: (bool value) {
-                setState(() {
-                  _notificationsEnabled = value;
-                });
-              },
-              secondary: const Icon(Icons.notifications, color: darkNavy),
-              activeColor: pastelYellow,
-            ),
-          ),
-          Container(
-            decoration: BoxDecoration(
-              border: Border.all(color: darkNavy, width: 2.0),
-              borderRadius: BorderRadius.circular(12.0),
-            ),
-            margin: const EdgeInsets.only(bottom: 12.0),
-            padding: const EdgeInsets.all(8.0),
-            child: SwitchListTile(
-              title: const Text("Location Sharing"),
-              subtitle: const Text("Share location with trusted contacts"),
-              value: _locationSharing,
-              onChanged: (bool value) {
-                setState(() {
-                  _locationSharing = value;
-                });
-              },
-              secondary: const Icon(Icons.location_on, color: darkNavy),
-              activeColor: pastelYellow,
-            ),
-          ),
-          Container(
-            decoration: BoxDecoration(
-              border: Border.all(color: darkNavy, width: 2.0),
-              borderRadius: BorderRadius.circular(12.0),
-            ),
-            margin: const EdgeInsets.only(bottom: 12.0),
-            padding: const EdgeInsets.all(8.0),
-            child: SwitchListTile(
-              title: const Text("Emergency Alerts"),
-              subtitle: const Text("Send automatic alerts in emergencies"),
-              value: _emergencyAlerts,
-              onChanged: (bool value) {
-                setState(() {
-                  _emergencyAlerts = value;
-                });
-              },
-              secondary: const Icon(Icons.warning_amber_rounded, color: darkNavy),
-              activeColor: pastelYellow,
-            ),
-          ),
-          Divider(height: 40, color: white.withOpacity(0.2)),
-          const Text(
-            "Account Information",
-            style: TextStyle(
-              fontSize: 20,
-              fontWeight: FontWeight.bold,
-              color: white,
-            ),
-          ),
-          const SizedBox(height: 10),
-          Container(
-            decoration: BoxDecoration(
-              border: Border.all(color: darkNavy, width: 2.0),
-              borderRadius: BorderRadius.circular(12.0),
-            ),
-            margin: const EdgeInsets.only(bottom: 12.0),
-            padding: const EdgeInsets.all(8.0),
-            child: ListTile(
-              leading: const Icon(Icons.person, color: darkNavy),
-              title: const Text("Caregiver Profile"),
-              trailing: const Icon(Icons.chevron_right, color: darkNavy),
-              onTap: () {
-                // TODO: Navigate to profile screen
-              },
-            ),
-          ),
-          Container(
-            decoration: BoxDecoration(
-              border: Border.all(color: darkNavy, width: 2.0),
-              borderRadius: BorderRadius.circular(12.0),
-            ),
-            margin: const EdgeInsets.only(bottom: 12.0),
-            padding: const EdgeInsets.all(8.0),
-            child: ListTile(
-              leading: const Icon(Icons.security, color: darkNavy),
-              title: const Text("Privacy & Security"),
-              trailing: const Icon(Icons.chevron_right, color: darkNavy),
-              onTap: () {
-                // TODO: Navigate to privacy settings
-              },
-            ),
-          ),
-          Container(
-            decoration: BoxDecoration(
-              border: Border.all(color: darkNavy, width: 2.0),
-              borderRadius: BorderRadius.circular(12.0),
-            ),
-            margin: const EdgeInsets.only(bottom: 12.0),
-            padding: const EdgeInsets.all(8.0),
-            child: ListTile(
-              leading: const Icon(Icons.logout, color: darkNavy),
-              title: const Text("Sign Out"),
-              trailing: const Icon(Icons.chevron_right, color: darkNavy),
-              onTap: _isLoggingOut ? null : () => _logout(),
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
